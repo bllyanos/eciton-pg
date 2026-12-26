@@ -7,7 +7,7 @@ experimental, like swarm itself.
 swarm add git@github.com:bllyanos/swarm-pg.git
 ```
 
-It is imported as `pg`, and needs swarm 0.2.
+It is imported as `pg`, and needs swarm 0.3.
 
 ```swarm
 import io
