@@ -33,7 +33,7 @@ pub server Listening(settings: Settings, channels: List[String], to: Address[Lis
   # The task has the connection, so both go along with this server.
   state work: Option[Task[Void]] = None
 
-  on Start() Result[Void, String] from caller do
+  on Begin() Result[Void, String] from caller do
     monitor to
     monitor pool
     next with (work: Some(tasks.async(() -> begin(settings, channels, to, caller))))

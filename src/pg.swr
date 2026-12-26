@@ -584,7 +584,7 @@ end
 
 fn start_listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address[Pool]) Result[Address[Listening], String] do
   listening = spawn listening.Listening(settings, channels, to, pool)
-  match call Start on listening within time.infinity do
+  match call Begin on listening within time.infinity do
     Ok(_) -> Ok(listening)
     Err(why) -> do
       cast Close on listening
