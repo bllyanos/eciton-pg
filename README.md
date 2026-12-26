@@ -53,6 +53,9 @@ end
   `call Query("... where id = any($1)", [[1, 2, 3]])`.
 - **A row** becomes a struct or a map by the names of its columns, a tuple by their order, or a single
   value. `@pg.Name("created_at")` before a field gives it another name in tables.
+- **Structs in a tuple** for a join: `select u.id as "0.id", p.id as "1?.id", p.title as "1?.title" from ...`
+  is a `(User, Option[Post])`. The number says to which part of the tuple a column belongs, and with a `?`
+  the part is `None` if all of its columns are NULL. For fields with a `@json.Name`, that is the name here.
 - A statement with values is prepared once for each connection, and only sent again after that.
 - **`call` gives up after 5 seconds**, as always in swarm, and the server goes on. `within 60_000` waits
   longer, and `?statement_timeout=5000` in the address stops the server too.

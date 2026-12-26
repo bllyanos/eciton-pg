@@ -168,6 +168,21 @@ test "fields can have other names in tables" do
   assert.equal(own, Ok(Some(post)))
 end
 
+test "structs in a tuple, as the names of the columns say" do
+  db = open()
+  users(db)
+  run(db, "insert into users (name, age) values ('ada', 36), ('bob', null)")
+  sql = "select a.id as \"0.id\", a.name as \"0.name\", a.age as \"0.age\", b.name as \"1?.name\", b.age as \"1?.age\", 7 as \"2\" from users a left join users b on b.id = a.id + 1 order by a.id"
+  found: Result[List[(User, Option[NewUser], Int)], String] = call Query(sql) on db
+  assert.equal(found, Ok([
+    (User(id: 1, name: "ada", age: Some(36)), Some(NewUser(name: "bob")), 7),
+    (User(id: 2, name: "bob", age: None), None, 7),
+  ]))
+  # Other names mean nothing, so the order counts.
+  plain: Result[Option[(Int, Int)], String] = call First("select 1 as \"1.a\", 2 as \"0.b\"") on db
+  assert.equal(plain, Ok(Some((1, 2))))
+end
+
 test "places with names are only where they are meant" do
   db = open()
   sql = "select ':a' || $$:a$$ || \":a\"::text || :b::text /* :c */ || :b as \":d\" from (select 'x'::text as \":a\") t -- :e"

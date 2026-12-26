@@ -21,7 +21,8 @@
 # struct or a map fills places with names, like `:name`.
 #
 # A row becomes a struct by the names of its columns, a tuple by their order, and where there is one
-# column, that value. NULL is `None`.
+# column, that value. NULL is `None`. Columns called `0.id`, `0.name` and `1.id` are the fields of the
+# structs in a tuple, and with `1?.id` the second one is `None` if all of its columns are NULL.
 #
 # `connect` gives a pool. Each statement takes a connection that is free, or waits in a row for the
 # next one. So what has to happen in order waits for its replies, or stands in a `transaction`.
@@ -645,7 +646,14 @@ end
 fn in_json(field: reflection.Field) String, do: options.unwrap_or(reflection.note(field, json.Name), field.name)
 
 # How a row becomes a value: by the names of its columns, by their order, or as its only one.
-type Shape = Fields | Order | Single
+type Shape = Fields | Order | Single | Parts(all: List[Part])
+
+# The columns of one part of a tuple. If it can be missing, it is when all of them are NULL.
+struct Part do
+  labels: List[String] = []
+  can_miss: Bool
+  is_struct: Bool
+end
 
 fn shape[A](of: Type[A]) Shape do
   name = reflection.name(of)
@@ -672,7 +680,10 @@ fn first[A](answer: Result[Answer, String]) Result[Option[A], String], do: Ok(li
 
 fn all[A](answer: Result[Answer, String]) Result[List[A], String] do
   found = answer?
-  how = shape(A)
+  how = match shape(A) do
+    Order -> options.unwrap_or(parts_of_row(found.columns), Order)
+    one -> one
+  end
   width = lists.length(found.columns)
   if width == 0 do
     return Ok([])
@@ -685,9 +696,53 @@ fn all[A](answer: Result[Answer, String]) Result[List[A], String] do
   rows = wire.rows(found.rows, found.columns, fields -> match how do
     Fields -> values.row(Some(labels), fields)
     Order -> values.row(None, fields)
+    Parts(all) -> values.row(None, together(all, fields))
     Single -> lists.join(fields, "")
   end)
   json.read("[" + lists.join(rows, ",") + "]") |> results.map_err(why -> "a row is no #{reflection.name(A)}: #{why}")
+end
+
+PART = r"^([0-9]{1,4})(\??)(?:\.(.*))?$"
+
+# Where columns say with their names to which part of a tuple they belong, as `0.id`, `0.name` and
+# `1?.id` do.
+fn parts_of_row(columns: List[Column]) Option[Shape] do
+  names = lists.map(columns, column -> column.name)
+  if not lists.any(names, name -> strings.contains(name, ".")) or not lists.all(names, name -> regex.matches(name, PART)) do
+    return None
+  end
+  # Those of one part stand beside each other.
+  parts = lists.reduce(names, [], (parts, name) -> do
+    part = regex.replace(name, PART, "$1")
+    if lists.last(parts) == Some(part) do parts else parts + [part] end
+  end)
+  if parts != lists.map(0..(lists.length(parts) - 1), strings.from) do
+    return None
+  end
+  Some(Parts(lists.map(parts, part -> do
+    own = lists.filter(names, name -> regex.replace(name, PART, "$1") == part)
+    # Something that is there after the dot makes it a field.
+    Part(
+      labels: lists.map(own, name -> json.write(regex.replace(name, PART, "$3"))),
+      can_miss: lists.any(own, name -> regex.replace(name, PART, "$2") == "?"),
+      is_struct: lists.any(own, name -> strings.contains(name, ".")),
+    )
+  end)))
+end
+
+fn together(parts: List[Part], fields: List[String]) List[String]
+fn together([], _), do: []
+fn together([part | more], fields) do
+  count = lists.length(part.labels)
+  own = lists.take(fields, count)
+  made = if part.can_miss and lists.all(own, field -> field == "null") do
+    "null"
+  elsif part.is_struct do
+    values.row(Some(part.labels), own)
+  else
+    lists.join(own, "")
+  end
+  [made | together(more, lists.drop(fields, count))]
 end
 
 # ---- the way in
