@@ -34,6 +34,7 @@ import lists
 import maps
 import math
 import options
+import pg.listening
 import pg.places
 import pg.url
 import pg.values
@@ -113,6 +114,15 @@ pub server Pool(settings: Settings) do
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate lend(turn, work) with (free: left, open: open + 1)
+  end
+
+  # What `listen` sends.
+  on Listen(channels: List[String], to: Address[Listener]) Result[Address[Listening], String] do
+    if is_closed do
+      return Err("this pool is closed")
+    end
+    me = self
+    delegate start_listening(settings, channels, to, me)
   end
 
   # For a statement that found none free. Whoever gives one back passes it on to the first who waits.
@@ -271,6 +281,66 @@ end
 
 fn inside(line: Address[Wire], job: Result[Job, String]) Result[Answer, String] do
   known(call Do(job? with (place: Inside)) on line within time.infinity)
+end
+
+# ---- channels
+
+## Says something on a channel, to everybody who listens there. In a transaction they hear it when that
+## counts, and never if it does not. The text can have up to 8,000 bytes, so it is best a key, and the rest
+## stands in a table.
+pub fn notify(db: Address[Database], channel: String, text: String) Result[Void, String] do
+  allowed(channel)?
+  call Run("select pg_notify($1, $2)", (channel, text)) on db?
+  Ok()
+end
+
+## Tells an actor everything that is said on these channels from now on, as `Notified(channel, text)`.
+## Any server with that message and `Missed` can hear it:
+##
+## ```swarm
+## #| import io
+## #| import pg
+## server Orders do
+##   on Notified(_, id: String), do: io.print("a new order:", id)
+##   on Missed, do: io.print("look at the table again")
+## end
+##
+## fn work(db: Address[Pool]) Result[Void, String] do
+##   pg.listen(db, ["orders"], spawn Orders())?
+##   pg.notify(db, "orders", "17")
+## end
+## ```
+##
+## It has a connection of its own, beside those of the pool. If that breaks, it makes a new one, tries
+## again as long as it takes, and then sends `Missed`: nobody keeps what was said in between. So what counts
+## stands in a table, and a message only says that it is worth a look. It ends with the actor or
+## with the pool, or with `cast Close on` what this gives.
+pub fn listen(db: Address[Pool], channels: List[String], to: Address[Listener]) Result[Address[Listening], String] do
+  if lists.is_empty(channels) do
+    return Err("there is no channel to listen to")
+  end
+  lists.map(channels, allowed) |> results.all?
+  call Listen(channels, to) on db within time.infinity
+end
+
+fn start_listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address[Pool]) Result[Address[Listening], String] do
+  listening = spawn listening.Listening(settings, channels, to, pool)
+  match call Start on listening within time.infinity do
+    Ok(_) -> Ok(listening)
+    Err(why) -> do
+      cast Close on listening
+      Err(why)
+    end
+  end
+end
+
+# Postgres would cut a longer name off where it listens, and then nobody ever hears anything.
+fn allowed(channel: String) Result[Void, String] do
+  size = bytes.length(strings.bytes(channel))
+  if size == 0 or size > 63 or strings.contains(channel, "\0") do
+    return Err("the name of a channel has 1 to 63 bytes, and `#{channel}` has #{size}")
+  end
+  Ok()
 end
 
 # ---- statements

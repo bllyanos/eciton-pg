@@ -402,3 +402,102 @@ test "a pool closes" do
   time.sleep(100)
   assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 0)
 end
+
+# ---- channels
+
+server Ears do
+  state heard: List[String] = []
+
+  on Notified(channel: String, text: String), do: next with (heard: heard + [channel + ":" + text])
+  on Missed(), do: next with (heard: heard + ["missed"])
+  on Heard() List[String], do: heard
+end
+
+# Waits until so many messages are there, for up to 20 seconds.
+fn heard(ears: Address[Ears], count: Int) List[String], do: heard(ears, count, 1000)
+
+fn heard(ears: Address[Ears], count: Int, tries: Int) List[String] do
+  found = call Heard on ears
+  if lists.length(found) >= count or tries == 0 do
+    return found
+  end
+  time.sleep(20)
+  heard(ears, count, tries - 1)
+end
+
+fn listeners(db: Address[Pool], name: String) Int do
+  found: Result[Option[Int], String] = call First("select count(*) from pg_stat_activity where application_name = $1 and query like 'listen%'", name) on db
+  options.unwrap(results.unwrap(found))
+end
+
+fn until(is_so: fn() Bool) Bool, do: until(is_so, 1000)
+
+fn until(is_so: fn() Bool, tries: Int) Bool do
+  if is_so() or tries == 0 do
+    return is_so()
+  end
+  time.sleep(20)
+  until(is_so, tries - 1)
+end
+
+test "whoever listens hears what is said" do
+  db = open("pool=2")
+  ears = spawn Ears()
+  odd = "Some \"odd\"; name"
+  assert.is_true(pg.listen(db, ["orders", odd], ears) |> results.is_ok)
+  assert.equal(pg.notify(db, "orders", "17"), Ok())
+  assert.equal(pg.notify(db, "nobody", "x"), Ok())
+  assert.equal(pg.notify(db, odd, "it's\n\"me\""), Ok())
+  assert.equal(heard(ears, 2), ["orders:17", odd + ":it's\n\"me\""])
+
+  # In a transaction it goes along with everything else.
+  _ = pg.transaction(db, tx -> do
+    pg.notify(tx, "orders", "never")?
+    failed: Result[Int, String] = Err("no")
+    failed
+  end)
+  done = pg.transaction(db, tx -> pg.notify(tx, "orders", "18"))
+  assert.equal(done, Ok())
+  assert.equal(heard(ears, 3) |> lists.drop(2), ["orders:18"])
+
+  # Many at once, for somebody who is slower than they come.
+  run(db, "select pg_notify('orders', n::text || repeat('x', 1000)) from generate_series(1, 2000) n")
+  assert.equal(heard(ears, 2003) |> lists.length, 2003)
+end
+
+test "names of channels that would never be heard are refused" do
+  db = open("pool=1")
+  long = repeated("x", 64)
+  ears = spawn Ears()
+  for name in ["", long, "a\0b"] do
+    assert.is_true(pg.listen(db, [name], ears) |> results.is_err)
+    assert.is_true(pg.notify(db, name, "x") |> results.is_err)
+  end
+  assert.is_true(pg.listen(db, [], ears) |> results.is_err)
+end
+
+test "a listener comes back, and says that something may be missing" do
+  db = open("pool=1&application_name=comes_back")
+  ears = spawn Ears()
+  assert.is_true(pg.listen(db, ["news"], ears) |> results.is_ok)
+  run(db, "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'comes_back' and query like 'listen%'")
+  assert.equal(heard(ears, 1), ["missed"])
+  assert.equal(pg.notify(db, "news", "again"), Ok())
+  assert.equal(heard(ears, 2), ["missed", "news:again"])
+end
+
+test "a listener ends with whoever it tells, and with the pool" do
+  other = open("pool=1")
+  db = open("pool=1&application_name=ends")
+  ears = spawn Ears()
+  first = pg.listen(db, ["news"], ears) |> results.unwrap
+  assert.equal(listeners(other, "ends"), 1)
+  cast Close on first
+  assert.is_true(until(() -> listeners(other, "ends") == 0))
+  assert.is_true(pg.listen(db, ["news"], ears) |> results.is_ok)
+  assert.equal(listeners(other, "ends"), 1)
+  cast Close on db
+  assert.is_true(until(() -> listeners(other, "ends") == 0))
+end
+
+fn repeated(text: String, times: Int) String, do: lists.map(1..times, _ -> text) |> lists.join("")

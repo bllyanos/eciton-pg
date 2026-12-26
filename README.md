@@ -84,6 +84,29 @@ end)
 - **Only what goes to `tx` belongs to it.** With `db` it goes over another connection.
 - `pg.transaction(tx, ...)` in there can fail on its own.
 
+## Channels
+
+`pg.listen` tells an actor what is said on some channels, and `pg.notify` says something there:
+
+```swarm
+server Orders do
+  on Notified(_, id: String), do: io.print("a new order:", id)
+  on Missed, do: io.print("look at the table again")
+end
+
+pg.listen(db, ["orders"], spawn Orders())?
+pg.notify(db, "orders", "17")?
+```
+
+- **In a transaction**, `pg.notify(tx, ...)` is heard when that counts, and never if it does not.
+- **It has a connection of its own**, beside those of the pool. If that breaks, it makes a new one, tries again
+  as long as it takes, and then sends `Missed`: nobody keeps what was said in between. So what counts
+  stands in a table, and a message only says that it is worth a look.
+- **An actor that is slow** only makes its own listener wait. Postgres then keeps the messages, 8 GB of
+  them if nothing else is set.
+- A text has up to 8,000 bytes, and the name of a channel up to 63. It is taken as it is, with capitals and all.
+- It ends with the actor or with the pool, or with `cast Close on` what `pg.listen` gives.
+
 ## Mistakes
 
 An `Err` is a text with the code of Postgres at its end, and `pg.code` finds that:
@@ -113,8 +136,7 @@ The password goes by SCRAM. MD5 is refused, and a password in the open only goes
 
 ## What it cannot do yet
 
-- `copy`, `listen` and `notify`, and reading a very large answer piece by piece: all rows are in the
-  memory at once.
+- `copy`, and reading a very large answer piece by piece: all rows are in the memory at once.
 - Stopping a statement on the server when nobody waits for it any more, other than with
   `statement_timeout`.
 

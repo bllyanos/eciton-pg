@@ -132,9 +132,14 @@ fn ready(line: Option[Line], settings: Settings) Result[Line, String] do
     end
     cast Close on there.connection
   end
+  Ok(Line(connection: enter_one(settings)?))
+end
+
+## A new connection that is ready for statements.
+pub fn enter_one(settings: Settings) Result[Address[OpenConnection], String] do
   connection = tcp.open(settings.host, settings.port)?
   match greet(connection, settings) do
-    Ok(_) -> Ok(Line(connection:))
+    Ok(_) -> Ok(connection)
     Err(why) -> do
       cast Close on connection
       Err("cannot connect to the database at #{settings.host}:#{settings.port}: #{why}")
@@ -144,13 +149,13 @@ end
 
 # ---- messages
 
-fn message(kind: String, body: Bytes) Bytes, do: strings.bytes(kind) + <<bytes.length(body) + 4: U32, body: Bytes>>
+pub fn message(kind: String, body: Bytes) Bytes, do: strings.bytes(kind) + <<bytes.length(body) + 4: U32, body: Bytes>>
 
-fn ended(text: String) Bytes, do: strings.bytes(text) + b"\0"
+pub fn ended(text: String) Bytes, do: strings.bytes(text) + b"\0"
 
 fn sync() Bytes, do: message("S", b"")
 
-struct Note do
+pub struct Note do
   kind: String
   body: Bytes
 end
@@ -161,7 +166,7 @@ fn notes(<<b"D", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
 fn notes(<<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>>), do: [Note(kind: text(kind), body:) | notes(rest)]
 fn notes(_), do: []
 
-fn text(data: Bytes) String, do: strings.from_bytes(data) |> results.unwrap_or("?")
+pub fn text(data: Bytes) String, do: strings.from_bytes(data) |> results.unwrap_or("?")
 
 # How far the whole messages go, and which one ends them: `Z` when the server is done, `G` when it
 # wants data, and nothing if more has to come.
@@ -334,7 +339,7 @@ fn changed(tag: String) Int do
 end
 
 # `duplicate key value violates unique constraint "users_email_key" (23505)`
-fn problem(body: Bytes) String do
+pub fn problem(body: Bytes) String do
   fields = text(body) |> strings.split("\0")
   field = letter -> fields |> lists.find(f -> strings.starts_with(f, letter)) |> options.unwrap_or(letter) |> regex.replace("^.", "")
   "#{field("M")} (#{field("C")})"
@@ -406,15 +411,16 @@ end
 # What the server has to prove, if the password goes by SCRAM.
 type Proof = Waits | Asked(nonce: String) | Expects(signature: Bytes) | Proven
 
-fn next_note(connection: Address[OpenConnection], have: Bytes) Result[(Note, Bytes), String] do
+## The next message, and what came behind it.
+pub fn next_note(connection: Address[OpenConnection], have: Bytes, limit: Option[Int]) Result[(Note, Bytes), String] do
   match have do
     <<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>> -> Ok((Note(kind: text(kind), body:), rest))
-    _ -> next_note(connection, have + next_piece(connection, Some(PATIENCE))?)
+    _ -> next_note(connection, have + next_piece(connection, limit)?, limit)
   end
 end
 
 fn enter(connection: Address[OpenConnection], settings: Settings, have: Bytes, proof: Proof) Result[Void, String] do
-  note, rest = next_note(connection, have)?
+  note, rest = next_note(connection, have, Some(PATIENCE))?
   match note.kind do
     "E" -> Err(problem(note.body))
     "Z" -> Ok()
