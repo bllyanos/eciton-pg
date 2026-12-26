@@ -108,9 +108,13 @@ test "values keep what they are" do
   same(db, "uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
   same(db, "date", "2026-12-26")
   same(db, "text", Happy)
-  data = bytes.to_base64(b"\0\x01\xff")
+  data = b"\0\x01\xff"
   same(db, "bytea", data)
-  same(db, "bytea[]", [data])
+  same(db, "bytea", b"")
+  same(db, "bytea[]", [data, b""])
+  same(db, "bytea[]", [Some(data), None])
+  same(db, "jsonb", [{"raw": data}])
+  same(db, "bytea", every_byte(7))
   missing: Option[Int] = None
   nothing: Result[Option[Option[Int]], String] = call First("select $1::int", [missing]) on db
   assert.equal(nothing, Ok(Some(None)))
@@ -121,6 +125,31 @@ test "values keep what they are" do
   # As the server sees it, and not only the same both ways.
   texts: Result[Option[(String, String, String)], String] = call First("select ($1::timestamptz)::text, ($2::int[])::text, ($3::jsonb)::text", (0, [1, 2], {"a": 1.5})) on db
   assert.equal(texts, Ok(Some(("1970-01-01 00:00:00+00", "{1,2}", "{\"a\": 1.5}"))))
+end
+
+# All bytes there are, twice as often with each turn.
+fn every_byte(turns: Int) Bytes
+fn every_byte(0), do: bytes.from_list(lists.map(0..255, n -> U8(n)))
+fn every_byte(turns), do: every_byte(turns - 1) + every_byte(turns - 1)
+
+struct Photo do
+  id: Int
+  data: Bytes
+  small: Option[Bytes]
+end
+
+test "bytes are Bytes" do
+  db = open("pool=1")
+  run(db, "create temp table photos (id int, data bytea not null, small bytea)")
+  photo = Photo(id: 1, data: b"\x89PNG\r\n\0", small: None)
+  assert.equal(call Run("insert into photos values (:id, :data, :small)", photo) on db, Ok(1))
+  back: Result[List[Photo], String] = call Query("select * from photos where data = $1", photo.data) on db
+  assert.equal(back, Ok([photo]))
+  hex: Result[Option[String], String] = call First("select encode(data, 'hex') from photos") on db
+  assert.equal(hex, Ok(Some("89504e470d0a00")))
+  # A number beside them does not change them.
+  both: Result[Option[(Float, Bytes)], String] = call First("select $1::float8, $2::bytea", (1.5, photo.data)) on db
+  assert.equal(both, Ok(Some((1.5, photo.data))))
 end
 
 struct Post do
@@ -159,7 +188,7 @@ test "mistakes are an Err, and the connection goes on" do
   assert.equal(call Run("selec 1") on db, Err("syntax error at or near \"selec\" (42601)"))
   assert.equal(call Run("select $1::int", (1, 2)) on db, Err("the statement has 1 places for values, and got 2"))
   assert.equal(call Run("select $1::int", "a") on db, Err("invalid input syntax for type integer: \"a\" (22P02)"))
-  assert.equal(call Run("select $1::bytea", "?") on db, Err("$1: bytes go as `bytes.to_base64(data)`, and this is something else"))
+  assert.equal(call Run("select $1::bytea", "?") on db, Err("$1: this place takes Bytes, and this is something else"))
   assert.equal(call Run("select $1::text", "a\0b") on db, Err("$1: a text of Postgres cannot have the character 0 in it"))
   assert.equal(call Run("select 1\0; drop table users") on db, Err("a text of Postgres cannot have the character 0 in it"))
   wide: Result[List[Int], String] = call Query("select 1, 2") on db

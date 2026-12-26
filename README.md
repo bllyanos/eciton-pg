@@ -7,7 +7,7 @@ experimental, like swarm itself.
 swarm add git@github.com:bllyanos/swarm-pg.git
 ```
 
-It is imported as `pg`, and needs swarm 0.1.1.
+It is imported as `pg`, and needs swarm 0.1.3.
 
 ```swarm
 import io
@@ -65,7 +65,7 @@ end
 | `bool` | `Bool` |
 | `timestamptz`, `timestamp` | `Int`, a moment as in `time.now()`. `created::text` gives a text |
 | `json`, `jsonb` | any type that fits, or `Json` |
-| `bytea` | `String` in base64: `bytes.to_base64(data)` and `bytes.from_base64(text)` |
+| `bytea` | `Bytes` |
 | lists, like `int[]` | `List` |
 | all others, like `text`, `uuid`, `date` and enums | `String`, or a type whose shapes have no fields |
 | NULL | `None` |

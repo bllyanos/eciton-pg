@@ -113,7 +113,8 @@ pub fn written(_, Value(data: Null, ..)), do: Ok(None)
 pub fn written(Tree, Value(data: Number(_), exact:)), do: Ok(Some(exact))
 pub fn written(Tree, Value(data:, exact:)), do: Ok(Some(if has_number(data) do exact else json.write(data) end))
 pub fn written(Raw, Value(data: Text(s), ..)) do
-  data = bytes.from_base64(s) |> results.map_err(_ -> "bytes go as `bytes.to_base64(data)`, and this is something else")?
+  # Bytes are a text in base64 as Json.
+  data = bytes.from_base64(s) |> results.map_err(_ -> "this place takes Bytes, and this is something else")?
   Ok(Some("\\x" + bytes.to_hex(data)))
 end
 
