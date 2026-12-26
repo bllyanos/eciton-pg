@@ -132,6 +132,20 @@ sum = pg.fold_rows(db, User, "select * from users where age > $1", 18, 0, (sum, 
 - A single row still has to fit in the memory.
 - With `tx` they belong to that transaction. During a `copy`, every other statement for `tx` is an `Err`.
 
+## Jobs
+
+The module `jobs` of swarm works with a pool as it does with SQLite, and then several machines share the
+work:
+
+```swarm
+emails: Queue[Email] = jobs.queue(db, "emails")?
+pg.transaction(db, tx -> jobs.add(jobs.within(emails, tx), Email(to: "ada@example.com")))?
+spawn App(jobs.work(emails, send))      # a supervisor with a jobs.Worker, on every machine
+```
+
+Each job goes to one worker. If its machine is gone, another one does it half a minute later. The
+clock of the database counts, and not those of the machines.
+
 ## Mistakes
 
 An `Err` is a text with the code of Postgres at its end, and `pg.code` finds that:

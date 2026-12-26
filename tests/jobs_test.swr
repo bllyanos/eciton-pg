@@ -1,0 +1,117 @@
+# The module `jobs` of swarm with a pool in the place of `sqlite`.
+
+import assert
+import jobs
+import lists
+import maps
+import options
+import pg
+import results
+import strings
+import system
+import tasks
+import time
+
+fn open(more: String) Address[Pool] do
+  place = system.env("PG_PLACE") |> options.unwrap
+  results.unwrap(pg.connect("postgres://postgres:p%40ss%2Fword@#{place}?#{more}"))
+end
+
+server Memory do
+  state seen: List[String] = []
+
+  on Add(line: String) Int do
+    reply lists.length(seen) + 1 with (seen: [line | seen])
+  end
+
+  on Seen List[String], do: seen
+end
+
+fn until(is_so: fn() Bool) Bool, do: until(is_so, 1500)
+
+fn until(is_so: fn() Bool, tries: Int) Bool do
+  if is_so() or tries == 0 do
+    return is_so()
+  end
+  time.sleep(20)
+  until(is_so, tries - 1)
+end
+
+fn empty(queue: Queue[String]) Bool, do: until(() -> jobs.length(queue) == Ok(0))
+
+test "several machines share the jobs, and each is done once" do
+  # Each has a pool of its own, and all of them make the table at the same time.
+  machines = lists.map(1..3, _ -> open("pool=3"))
+  _ = call Run("drop table if exists _jobs") on machines[0]
+  queues: List[Queue[String]] = tasks.map(machines, db -> jobs.queue(db, "shared") |> results.unwrap) |> results.unwrap
+  queue = queues[0]
+  memory = spawn Memory()
+  run = job -> do
+    _ = call Add(job) on memory
+    Ok()
+  end
+  added = pg.transaction(machines[0], tx -> lists.map(1..300, n -> jobs.add(jobs.within(queue, tx), "job #{n}")) |> results.all)
+  assert.is_true(results.is_ok(added))
+  assert.equal(jobs.length(queue), Ok(300))
+  workers = lists.map(queues, q -> spawn jobs.Worker(jobs.work(q, run), 4))
+  assert.is_true(empty(queue))
+  seen = call Seen on memory
+  assert.equal(lists.length(seen), 300)
+  assert.equal(seen |> lists.map(job -> (job, 1)) |> maps.from |> maps.length, 300)
+
+  # What is taken back leaves no job behind.
+  gone: Result[Int, String] = pg.transaction(machines[1], tx -> do
+    jobs.add(jobs.within(queue, tx), "never")?
+    Err("changed my mind")
+  end)
+  assert.equal(gone, Err("changed my mind"))
+  assert.equal(jobs.length(queue), Ok(0))
+
+  # Something that repeats is there once, however many machines say so, and each turn is one job.
+  start = time.ticks()
+  lists.map(queues, q -> jobs.repeat(q, "tick", 400, "tick")) |> results.all |> results.unwrap
+  assert.equal(jobs.length(queue), Ok(1))
+  ticks = () -> call Seen on memory |> lists.filter(job -> job == "tick") |> lists.length
+  assert.is_true(until(() -> ticks() >= 4))
+  assert.is_true(ticks() <= (time.ticks() - start) / 400 + 1)
+  assert.equal(jobs.stop_repeating(queue, "tick"), Ok())
+  assert.equal(lists.length(workers), 3)
+end
+
+test "what fails is tried again, and shown after too often" do
+  db = open("pool=3")
+  queue: Queue[String] = jobs.queue(db, "failing") |> results.unwrap
+  memory = spawn Memory()
+  spawn jobs.Worker(jobs.work(queue, job -> do
+    times = call Add(job) on memory
+    if job == "never" or times < 2 do Err("not yet\0") else Ok() end
+  end), 2)
+  assert.equal(jobs.add_in(queue, "twice", 50), Ok())
+  assert.is_true(empty(queue))
+  assert.equal(call Seen on memory, ["twice", "twice"])
+
+  # It has been tried nine times before.
+  assert.equal(jobs.add_at(queue, "never", time.now() + 3_600_000), Ok())
+  _ = call Run("update _jobs set tries = 9, starts = 0") on db
+  assert.is_true(until(() -> lists.length(results.unwrap(jobs.failed(queue))) == 1))
+  failed = jobs.failed(queue) |> results.unwrap
+  assert.equal((failed[0].job, failed[0].error), ("never", "not yet"))
+  assert.equal(jobs.length(queue), Ok(0))
+  assert.equal(jobs.drop(queue, failed[0].id), Ok())
+  assert.equal(jobs.failed(queue), Ok([]))
+end
+
+test "a job whose machine is gone is done by another one" do
+  db = open("pool=3")
+  queue: Queue[String] = jobs.queue(db, "left") |> results.unwrap
+  memory = spawn Memory()
+  assert.equal(jobs.add(queue, "a"), Ok())
+  # As if a worker had taken it half a minute ago.
+  _ = call Run("update _jobs set tries = 1, starts = starts - 1") on db
+  spawn jobs.Worker(jobs.work(queue, job -> do
+    _ = call Add(job) on memory
+    Ok()
+  end), 1)
+  assert.is_true(empty(queue))
+  assert.equal(call Seen on memory, ["a"])
+end
