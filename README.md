@@ -149,6 +149,22 @@ spawn App(jobs.work(emails, send))      # a supervisor with a jobs.Worker, on ev
 Each job goes to one worker. If its machine is gone, another one does it half a minute later. The
 clock of the database counts, and not those of the machines.
 
+## Nodes of a cluster
+
+Programs that [work as one](https://github.com/bllyanos/swarmlang/blob/main/docs/guide/cluster.md) have to find each
+other. If they share a database anyway, nothing else is needed for that:
+
+```swarm
+cluster.join(cluster.Settings(find: pg.nodes(db), secret: options.unwrap(system.env("CLUSTER_SECRET"))))
+```
+
+Every node writes the address at which Postgres sees it into the table `cluster_nodes`, every 5 seconds, and one that
+was silent for 30 is taken off. If the database is gone for a while, the nodes stay together: they only cannot
+find new ones. `pg.nodes(db, 7001)` is for another port.
+
+- This needs swarm 0.4, and the rest of this package works with 0.3.
+- It does not work through PgBouncer, as Postgres then only sees that.
+
 ## Mistakes
 
 An `Err` is a text with the code of Postgres at its end, and `pg.code` finds that:
