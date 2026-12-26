@@ -1,0 +1,136 @@
+# The connection that only listens, for `pg.listen`.
+
+import actors
+import lists
+import log
+import options
+import pg.url
+import pg.wire
+import results
+import strings
+import tasks
+import tcp
+import time
+
+## What `listen` tells: every server with these two messages can hear it.
+pub protocol Listener do
+  ## Somebody said this on a channel. The text is empty if they said none.
+  on Notified(channel: String, text: String)
+  ## The connection was gone for a while, and what was said then is lost. So look at the tables again.
+  on Missed()
+end
+
+# So long it listens before it looks whether it still has to.
+TURN = 500
+# After so many turns without a word it asks whether the server is still there, and waits so long for that.
+SILENCE = 60
+PATIENCE = 10_000
+# The longest pause before it tries to connect again.
+LONGEST = 30_000
+
+## Tells an actor what comes on some channels, until that one or the pool ends.
+pub server Listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address) do
+  # The task has the connection, so both go along with this server.
+  state work: Option[Task[Void]] = None
+
+  on Begin() Result[Void, String] from caller do
+    monitor to
+    monitor pool
+    next with (work: Some(tasks.async(() -> begin(settings, channels, to, caller))))
+  end
+
+  on Close(), do: stop
+  on Down(_, _), do: stop
+end
+
+fn begin(settings: Settings, channels: List[String], to: Address[Listener], caller: Caller[Result[Void, String]]) do
+  match enter(settings, channels) do
+    Err(why) -> actors.reply(caller, Err(why))
+    Ok(line) -> do
+      actors.reply(caller, Ok())
+      go_on(settings, channels, to, line)
+    end
+  end
+end
+
+fn go_on(settings: Settings, channels: List[String], to: Address[Listener], line: (Address[OpenConnection], Bytes)) do
+  connection, have = line
+  why = hear(connection, have, to, 0)
+  cast Close on connection
+  log.warn("the connection that listens broke", {"channels": lists.join(channels, ", "), "reason": why})
+  line = again(settings, channels, 500)
+  # It listens already, so whoever looks now misses nothing.
+  cast Missed on to
+  go_on(settings, channels, to, line)
+end
+
+fn again(settings: Settings, channels: List[String], pause: Int) (Address[OpenConnection], Bytes) do
+  time.sleep(pause)
+  match enter(settings, channels) do
+    Ok(line) -> line
+    Err(why) -> do
+      log.warn("cannot listen", {"channels": lists.join(channels, ", "), "reason": why})
+      again(settings, channels, if pause * 2 > LONGEST do LONGEST else pause * 2 end)
+    end
+  end
+end
+
+# A connection that listens, and what came over it since.
+fn enter(settings: Settings, channels: List[String]) Result[(Address[OpenConnection], Bytes), String] do
+  connection = wire.enter_one(settings)?
+  sql = channels |> lists.map(c -> "listen \"" + strings.replace(c, "\"", "\"\"") + "\"") |> lists.join("; ")
+  begun = do_begin(connection, sql, b"")
+  if results.is_err(begun) do
+    cast Close on connection
+  end
+  Ok((connection, begun?))
+end
+
+fn do_begin(connection: Address[OpenConnection], sql: String, have: Bytes) Result[Bytes, String] do
+  call Write(wire.message("Q", wire.ended(sql))) on connection within time.infinity?
+  settled(connection, have, b"")
+end
+
+# Everything until the server is ready. What it tells in the meantime is no part of an answer, so
+# it is kept.
+fn settled(connection: Address[OpenConnection], have: Bytes, told: Bytes) Result[Bytes, String] do
+  note, rest = wire.next_note(connection, have, Some(PATIENCE))?
+  match note.kind do
+    "Z" -> Ok(told + rest)
+    "E" -> Err(wire.problem(note.body))
+    "A" -> settled(connection, rest, told + wire.message("A", note.body))
+    _ -> settled(connection, rest, told)
+  end
+end
+
+# Tells what comes, and gives back why nothing comes any more. Whoever has much to do makes this wait,
+# and then the server keeps the rest.
+fn hear(connection: Address[OpenConnection], have: Bytes, to: Address[Listener], silent: Int) String do
+  have = tell(have, to)
+  # In short turns, as a connection that waits for more does not hear that it is not needed any more.
+  match call Read(TURN) on connection within time.infinity do
+    Ok(Some(more)) -> hear(connection, have + more, to, 0)
+    Ok(None) -> "the server closed it"
+    Err(why) when silent < SILENCE and strings.starts_with(why, "nothing came") -> hear(connection, have, to, silent + 1)
+    # One that is gone without a word is only silent too.
+    Err(_) -> match do_begin(connection, "", have) do
+      Ok(told) -> hear(connection, told, to, 0)
+      Err(why) -> why
+    end
+  end
+end
+
+# Gives what is not whole yet.
+fn tell(have: Bytes, to: Address[Listener]) Bytes do
+  match have do
+    <<b"A", size: U32, _: U32, body: Bytes(size - 8) | rest>> -> do
+      match strings.split(wire.text(body), "\0") do
+        [channel, text | _] -> cast Notified(channel, text) on to
+        _ -> to
+      end
+      tell(rest, to)
+    end
+    <<_: U8, size: U32, _: Bytes(size - 4) | rest>> -> tell(rest, to)
+    _ -> have
+  end
+end

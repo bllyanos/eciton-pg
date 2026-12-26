@@ -168,6 +168,21 @@ test "fields can have other names in tables" do
   assert.equal(own, Ok(Some(post)))
 end
 
+test "structs in a tuple, as the names of the columns say" do
+  db = open()
+  users(db)
+  run(db, "insert into users (name, age) values ('ada', 36), ('bob', null)")
+  sql = "select a.id as \"0.id\", a.name as \"0.name\", a.age as \"0.age\", b.name as \"1?.name\", b.age as \"1?.age\", 7 as \"2\" from users a left join users b on b.id = a.id + 1 order by a.id"
+  found: Result[List[(User, Option[NewUser], Int)], String] = call Query(sql) on db
+  assert.equal(found, Ok([
+    (User(id: 1, name: "ada", age: Some(36)), Some(NewUser(name: "bob")), 7),
+    (User(id: 2, name: "bob", age: None), None, 7),
+  ]))
+  # Other names mean nothing, so the order counts.
+  plain: Result[Option[(Int, Int)], String] = call First("select 1 as \"1.a\", 2 as \"0.b\"") on db
+  assert.equal(plain, Ok(Some((1, 2))))
+end
+
 test "places with names are only where they are meant" do
   db = open()
   sql = "select ':a' || $$:a$$ || \":a\"::text || :b::text /* :c */ || :b as \":d\" from (select 'x'::text as \":a\") t -- :e"
@@ -402,3 +417,247 @@ test "a pool closes" do
   time.sleep(100)
   assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 0)
 end
+
+# ---- channels
+
+server Ears do
+  state heard: List[String] = []
+
+  on Notified(channel: String, text: String), do: next with (heard: heard + [channel + ":" + text])
+  on Missed(), do: next with (heard: heard + ["missed"])
+  on Heard() List[String], do: heard
+end
+
+# Waits until so many messages are there, for up to 20 seconds.
+fn heard(ears: Address[Ears], count: Int) List[String], do: heard(ears, count, 1000)
+
+fn heard(ears: Address[Ears], count: Int, tries: Int) List[String] do
+  found = call Heard on ears
+  if lists.length(found) >= count or tries == 0 do
+    return found
+  end
+  time.sleep(20)
+  heard(ears, count, tries - 1)
+end
+
+fn listeners(db: Address[Pool], name: String) Int do
+  found: Result[Option[Int], String] = call First("select count(*) from pg_stat_activity where application_name = $1 and query like 'listen%'", name) on db
+  options.unwrap(results.unwrap(found))
+end
+
+fn until(is_so: fn() Bool) Bool, do: until(is_so, 1000)
+
+fn until(is_so: fn() Bool, tries: Int) Bool do
+  if is_so() or tries == 0 do
+    return is_so()
+  end
+  time.sleep(20)
+  until(is_so, tries - 1)
+end
+
+test "whoever listens hears what is said" do
+  db = open("pool=2")
+  ears = spawn Ears()
+  odd = "Some \"odd\"; name"
+  assert.is_true(pg.listen(db, ["orders", odd], ears) |> results.is_ok)
+  assert.equal(pg.notify(db, "orders", "17"), Ok())
+  assert.equal(pg.notify(db, "nobody", "x"), Ok())
+  assert.equal(pg.notify(db, odd, "it's\n\"me\""), Ok())
+  assert.equal(heard(ears, 2), ["orders:17", odd + ":it's\n\"me\""])
+
+  # In a transaction it goes along with everything else.
+  _ = pg.transaction(db, tx -> do
+    pg.notify(tx, "orders", "never")?
+    failed: Result[Int, String] = Err("no")
+    failed
+  end)
+  done = pg.transaction(db, tx -> pg.notify(tx, "orders", "18"))
+  assert.equal(done, Ok())
+  assert.equal(heard(ears, 3) |> lists.drop(2), ["orders:18"])
+
+  # Many at once, for somebody who is slower than they come.
+  run(db, "select pg_notify('orders', n::text || repeat('x', 1000)) from generate_series(1, 2000) n")
+  assert.equal(heard(ears, 2003) |> lists.length, 2003)
+end
+
+test "names of channels that would never be heard are refused" do
+  db = open("pool=1")
+  long = repeated("x", 64)
+  ears = spawn Ears()
+  for name in ["", long, "a\0b"] do
+    assert.is_true(pg.listen(db, [name], ears) |> results.is_err)
+    assert.is_true(pg.notify(db, name, "x") |> results.is_err)
+  end
+  assert.is_true(pg.listen(db, [], ears) |> results.is_err)
+end
+
+test "a listener comes back, and says that something may be missing" do
+  db = open("pool=1&application_name=comes_back")
+  ears = spawn Ears()
+  assert.is_true(pg.listen(db, ["news"], ears) |> results.is_ok)
+  run(db, "select pg_terminate_backend(pid) from pg_stat_activity where application_name = 'comes_back' and query like 'listen%'")
+  assert.equal(heard(ears, 1), ["missed"])
+  assert.equal(pg.notify(db, "news", "again"), Ok())
+  assert.equal(heard(ears, 2), ["missed", "news:again"])
+end
+
+test "a listener ends with whoever it tells, and with the pool" do
+  other = open("pool=1")
+  db = open("pool=1&application_name=ends")
+  ears = spawn Ears()
+  first = pg.listen(db, ["news"], ears) |> results.unwrap
+  assert.equal(listeners(other, "ends"), 1)
+  cast Close on first
+  assert.is_true(until(() -> listeners(other, "ends") == 0))
+  assert.is_true(pg.listen(db, ["news"], ears) |> results.is_ok)
+  assert.equal(listeners(other, "ends"), 1)
+  cast Close on db
+  assert.is_true(until(() -> listeners(other, "ends") == 0))
+end
+
+# ---- much data
+
+fn numbers(db: Address[Pool]), do: run(db, "drop table if exists numbers; create table numbers (id int primary key, name text)")
+
+fn send_all(out: Address[Copy], n: Int, last: Int) Result[Void, String] do
+  if n > last do
+    Ok()
+  else
+    cast Send(pg.line([Some("#{n}"), if n % 2 == 0 do Some("a\tb\\c\n#{n}") else None end])) on out
+    send_all(out, n + 1, last)
+  end
+end
+
+INTO = "copy numbers (id, name) from stdin"
+
+test "copy_in sends many rows, and all of them count or none" do
+  db = open("pool=1")
+  numbers(db)
+  assert.equal(pg.copy_in(db, INTO, out -> send_all(out, 1, 20_000)), Ok(20_000))
+  odd: Result[Option[String], String] = call First("select name from numbers where id = 20000") on db
+  assert.equal(odd, Ok(Some("a\tb\\c\n20000")))
+  assert.equal(number(db, "select count(*) from numbers where name is null"), 10_000)
+
+  gives_up = pg.copy_in(db, INTO, out -> do
+    send_all(out, 20_001, 20_010)?
+    Err("changed my mind")
+  end)
+  assert.equal(gives_up, Err("changed my mind"))
+  crashes = pg.copy_in(db, INTO, out -> do
+    send_all(out, 20_001, 20_010)?
+    panic("oh no")
+  end)
+  assert.equal(crashes, Err("a task crashed: oh no"))
+  # One that would never end is stopped, as the server wants no more.
+  twice = pg.copy_in(db, INTO, out -> send_all(out, 1, 1_000_000_000)) |> results.unwrap_err
+  assert.equal(pg.code(twice), Some("23505"))
+  wrong = pg.copy_in(db, INTO, out -> do
+    cast Send(b"1\t2\t3\n") on out
+    Ok()
+  end) |> results.unwrap_err
+  assert.equal(pg.code(wrong), Some("22P04"))
+  assert.equal(number(db, "select count(*) from numbers"), 20_000)
+  large = pg.copy_in(db, "copy numbers from stdin (format csv)", out -> do
+    cast Send(b"") on out
+    cast Send(strings.bytes("0,\"" + repeated("0123456789", 300_000) + "\"\n")) on out
+    Ok()
+  end)
+  assert.equal(large, Ok(1))
+  assert.equal(number(db, "select length(name) from numbers where id = 0"), 3_000_000)
+end
+
+test "only a copy is a copy" do
+  db = open("pool=1")
+  numbers(db)
+  nothing: fn(Address[Copy]) Result[Void, String] = _ -> Ok()
+  assert.equal(pg.copy_in(db, "delete from numbers", nothing), Err("this is no `copy ... from stdin`"))
+  assert.is_true(pg.copy_in(db, "copy nowhere from stdin", nothing) |> results.unwrap_err |> strings.contains("does not exist"))
+  assert.is_true(pg.copy_in(db, "copy numbers to stdout", nothing) |> results.unwrap_err |> strings.contains("pg.fold_copy"))
+  assert.is_true(pg.fold_copy(db, "copy numbers from stdin", 0, (n, _) -> Ok(n)) |> results.unwrap_err |> strings.contains("pg.copy_in"))
+  assert.is_true(pg.copy_in(db, "copy numbers from stdin; drop table numbers", nothing) |> results.is_err)
+  assert.equal(number(db, "select count(*) from numbers"), 0)
+end
+
+test "fold_copy goes through what comes" do
+  db = open("pool=1")
+  sql = "copy (select n, repeat('x', 100) from generate_series(1, 50000) n) to stdout"
+  size = pg.fold_copy(db, sql, 0, (size, piece) -> Ok(size + bytes.length(piece)))
+  assert.equal(size, Ok(50_000 * 102 + 238_894))
+  # Whoever has enough leaves nothing behind.
+  early = pg.fold_copy(db, sql, 0, (_, _) -> Err("enough"))
+  assert.equal(early, Err("enough"))
+  crashed = pg.fold_copy(db, sql, 0, (_, _) -> panic("oh no"))
+  assert.equal(crashed, Err("a task crashed: oh no"))
+  halfway = pg.fold_copy(db, "copy (select 1 / (3000 - n) from generate_series(1, 5000) n) to stdout", 0, (n, _) -> Ok(n))
+  assert.equal(pg.code(results.unwrap_err(halfway)), Some("22012"))
+  assert.equal(number(db, "select 1"), 1)
+end
+
+test "copy belongs to its transaction" do
+  db = open("pool=1")
+  numbers(db)
+  done = pg.transaction(db, tx -> do
+    count = pg.copy_in(tx, INTO, out -> send_all(out, 1, 10))?
+    busy = pg.copy_in(tx, INTO, out -> do
+      call Run("select 1") on tx?
+      send_all(out, 11, 20)
+    end)
+    assert.is_true(strings.contains(results.unwrap_err(busy), "a `copy` goes on"))
+    Ok(count)
+  end)
+  assert.is_true(results.is_err(done))
+  assert.equal(number(db, "select count(*) from numbers"), 0)
+  both = pg.transaction(db, tx -> do
+    pg.copy_in(tx, INTO, out -> send_all(out, 1, 10))?
+    pg.fold_copy(tx, "copy (select id from numbers order by id) to stdout", b"", (all, piece) -> Ok(all + piece))
+  end)
+  assert.equal(both, Ok(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"))
+  early: Result[Int, String] = pg.transaction(db, tx -> do
+    _ = pg.fold_copy(tx, "copy (select id from numbers order by id) to stdout", 0, (_, _) -> Err("enough"))
+    call Run("delete from numbers") on tx
+  end)
+  assert.equal(early, Err("this transaction is over already"))
+  assert.equal(number(db, "select count(*) from numbers"), 10)
+end
+
+struct Row do
+  id: Int
+  name: Option[String]
+end
+
+test "fold_rows goes through very many rows" do
+  db = open("pool=1")
+  # More than the memory that one actor may have, if all of them came at once.
+  sum = pg.fold_rows(db, Row, "select n as id, repeat('x', $1) as name from generate_series(1, 200000) n", 1000, 0, (sum, row) -> Ok(sum + row.id))
+  assert.equal(sum, Ok(20_000_100_000))
+  none = pg.fold_rows(db, Int, "select 1 where false", 0, (n, _) -> Ok(n + 1))
+  assert.equal(none, Ok(0))
+  early = pg.fold_rows(db, Int, "select generate_series(1, 100000)", 0, (n, row) -> if row == 50 do Err("found it") else Ok(n) end)
+  assert.equal(early, Err("found it"))
+  halfway = pg.fold_rows(db, Int, "select 1 / (3000 - n) from generate_series(1, 5000) n", 0, (n, _) -> Ok(n))
+  assert.equal(pg.code(results.unwrap_err(halfway)), Some("22012"))
+  wrong = pg.fold_rows(db, Int, "select 'x'", 0, (n, _) -> Ok(n))
+  assert.is_true(strings.starts_with(results.unwrap_err(wrong), "a row is no Int"))
+  assert.equal(number(db, "select 1"), 1)
+end
+
+test "fold_rows leaves room for other statements" do
+  db = open("pool=1")
+  numbers(db)
+  assert.is_true(pg.copy_in(db, INTO, out -> send_all(out, 1, 1000)) |> results.is_ok)
+  done = pg.transaction(db, tx -> do
+    pg.fold_rows(tx, Row, "select * from numbers where id <= $1 order by id", 300, 0, (count, row) -> do
+      if row.id % 100 != 0 do
+        return Ok(count)
+      end
+      # Another one in the middle of it.
+      inner = pg.fold_rows(tx, Int, "select id from numbers limit 50", 0, (n, _) -> Ok(n + 1))?
+      changed = call Run("update numbers set name = 'seen' where id = $1", row.id) on tx?
+      Ok(count + inner + changed)
+    end)
+  end)
+  assert.equal(done, Ok(153))
+  assert.equal(number(db, "select count(*) from numbers where name = 'seen'"), 3)
+end
+
+fn repeated(text: String, times: Int) String, do: lists.map(1..times, _ -> text) |> lists.join("")

@@ -7,7 +7,7 @@ experimental, like swarm itself.
 swarm add git@github.com:bllyanos/swarm-pg.git
 ```
 
-It is imported as `pg`, and needs swarm 0.2.
+It is imported as `pg`, and needs swarm 0.3.
 
 ```swarm
 import io
@@ -53,6 +53,9 @@ end
   `call Query("... where id = any($1)", [[1, 2, 3]])`.
 - **A row** becomes a struct or a map by the names of its columns, a tuple by their order, or a single
   value. `@pg.Name("created_at")` before a field gives it another name in tables.
+- **Structs in a tuple** for a join: `select u.id as "0.id", p.id as "1?.id", p.title as "1?.title" from ...`
+  is a `(User, Option[Post])`. The number says to which part of the tuple a column belongs, and with a `?`
+  the part is `None` if all of its columns are NULL. For fields with a `@json.Name`, that is the name here.
 - A statement with values is prepared once for each connection, and only sent again after that.
 - **`call` gives up after 5 seconds**, as always in swarm, and the server goes on. `within 60_000` waits
   longer, and `?statement_timeout=5000` in the address stops the server too.
@@ -84,6 +87,68 @@ end)
 - **Only what goes to `tx` belongs to it.** With `db` it goes over another connection.
 - `pg.transaction(tx, ...)` in there can fail on its own.
 
+## Channels
+
+`pg.listen` tells an actor what is said on some channels, and `pg.notify` says something there:
+
+```swarm
+server Orders do
+  on Notified(_: String, id: String), do: io.print("a new order:", id)
+  on Missed, do: io.print("look at the table again")
+end
+
+pg.listen(db, ["orders"], spawn Orders())?
+pg.notify(db, "orders", "17")?
+```
+
+- **In a transaction**, `pg.notify(tx, ...)` is heard when that counts, and never if it does not.
+- **It has a connection of its own**, beside those of the pool. If that breaks, it makes a new one, tries again
+  as long as it takes, and then sends `Missed`: nobody keeps what was said in between. So what counts
+  stands in a table, and a message only says that it is worth a look.
+- **An actor that is slow** only makes its own listener wait. Postgres then keeps the messages, 8 GB of
+  them if nothing else is set.
+- A text has up to 8,000 bytes, and the name of a channel up to 63. It is taken as it is, with capitals and all.
+- It ends with the actor or with the pool, or with `cast Close on` what `pg.listen` gives.
+
+## Much data
+
+```swarm
+count = pg.copy_in(db, "copy numbers (id, name) from stdin", out -> do
+  cast Send(pg.line([Some("1"), Some("one")])) on out
+  cast Send(pg.line([Some("2"), None])) on out
+  Ok()
+end)?
+
+size = pg.fold_copy(db, "copy numbers to stdout (format csv)", 0, (size, piece) -> Ok(size + bytes.length(piece)))?
+
+sum = pg.fold_rows(db, User, "select * from users where age > $1", 18, 0, (sum, user) -> Ok(sum + user.id))?
+```
+
+- **None of it is in the memory as a whole.** Whoever is faster waits for the other side.
+- **`copy_in`** counts as a whole or not at all: an `Err` or a crash takes it back. If the server
+  wants no more, as after a row that does not fit, the function is stopped.
+- **`pg.line`** writes a row as `copy` wants it, so no text can break out of its place. Everything else that
+  Postgres takes, like `(format csv)`, goes as it is.
+- **`fold_copy`** gives whole rows, one or several in a piece.
+- **`fold_rows`** gives rows as values of a type, and gets them in pieces of about 256 KB. In a transaction the
+  function can send other statements to `tx` in between. With a pool it is a transaction of its own.
+- A single row still has to fit in the memory.
+- With `tx` they belong to that transaction. During a `copy`, every other statement for `tx` is an `Err`.
+
+## Jobs
+
+The module `jobs` of swarm works with a pool as it does with SQLite, and then several machines share the
+work:
+
+```swarm
+emails: Queue[Email] = jobs.queue(db, "emails")?
+pg.transaction(db, tx -> jobs.add(jobs.within(emails, tx), Email(to: "ada@example.com")))?
+spawn App(jobs.work(emails, send))      # a supervisor with a jobs.Worker, on every machine
+```
+
+Each job goes to one worker. If its machine is gone, another one does it half a minute later. The
+clock of the database counts, and not those of the machines.
+
 ## Mistakes
 
 An `Err` is a text with the code of Postgres at its end, and `pg.code` finds that:
@@ -113,8 +178,6 @@ The password goes by SCRAM. MD5 is refused, and a password in the open only goes
 
 ## What it cannot do yet
 
-- `copy`, `listen` and `notify`, and reading a very large answer piece by piece: all rows are in the
-  memory at once.
 - Stopping a statement on the server when nobody waits for it any more, other than with
   `statement_timeout`.
 
