@@ -36,6 +36,8 @@ fn main() do
 end
 ```
 
+[sworm](https://github.com/bllyanos/sworm) makes tables of structs with it, and asks for their rows.
+
 ## Statements
 
 | | |
@@ -116,7 +118,6 @@ The password goes by SCRAM. MD5 is refused, and a password in the open only goes
   free. This matters if some statements take much longer than others.
 - Stopping a statement on the server when nobody waits for it any more, other than with
   `statement_timeout`.
-- `sworm` only speaks SQLite so far.
 
 ## Tests
 

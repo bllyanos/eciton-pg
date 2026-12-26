@@ -135,6 +135,8 @@ test "fields can have other names in tables" do
   post = Post(id: 4, title: "x")
   back: Result[Option[Post], String] = call First("select :post_id::int as post_id, :the_title::text as the_title", post) on db
   assert.equal(back, Ok(Some(post)))
+  own: Result[Option[Post], String] = call First("select :id::int as id, :title::text as title", post) on db
+  assert.equal(own, Ok(Some(post)))
 end
 
 test "places with names are only where they are meant" do

@@ -286,17 +286,18 @@ fn names_of[A](of: Type[A]) Map[String, String] do
   end
   match shape(of) do
     Fields -> do
-      all = reflection.fields(of) |> lists.map(field -> do
-        there = options.unwrap_or(reflection.note(field, json.Name), field.name)
-        (options.unwrap_or(reflection.note(field, Name), there), there)
-      end)
-      maps.from(all)
+      fields = reflection.fields(of)
+      # Its own name fits too, unless another field is called so in tables.
+      own = lists.map(fields, field -> (field.name, in_json(field)))
+      maps.from(own + lists.map(fields, field -> (options.unwrap_or(reflection.note(field, Name), in_json(field)), in_json(field))))
     end
     _ -> {}
   end
 end
 
 # ---- rows
+
+fn in_json(field: reflection.Field) String, do: options.unwrap_or(reflection.note(field, json.Name), field.name)
 
 # How a row becomes a value: by the names of its columns, by their order, or as its only one.
 type Shape = Fields | Order | Single
