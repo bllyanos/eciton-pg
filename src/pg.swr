@@ -23,9 +23,10 @@
 # A row becomes a struct by the names of its columns, a tuple by their order, and where there is one
 # column, that value. NULL is `None`.
 #
-# `connect` gives a pool. Each statement goes over the connection that has the least to do, so what
-# has to happen in order waits for its replies, or stands in a `transaction`.
+# `connect` gives a pool. Each statement takes a connection that is free, or waits in a row for the
+# next one. So what has to happen in order waits for its replies, or stands in a `transaction`.
 
+import actors
 import bytes
 import crypto
 import json
@@ -64,107 +65,133 @@ end
 ## Some connections to one database, for every actor that has the address. `connect` makes one. It
 ## can stand under a supervisor too, with the settings that `settings` gives.
 pub server Pool(settings: Settings) do
-  state links: List[Address[Link]] = lists.map(1..settings.pool, _ -> spawn Link(settings))
-  # What each of them has to do.
-  state load: List[Int] = lists.map(1..settings.pool, _ -> 0)
+  state free: List[Address[Wire]] = lists.map(1..settings.pool, _ -> spawn wire.Wire(settings))
+  # Those who come when none is free, the first one in front.
+  state waiting: List[Caller[Address[Wire]]] = []
+  # How many statements and transactions have begun, and not ended.
+  state open: Int = 0
+  state is_closed: Bool = false
 
   ## Runs statements that give no rows, one or several with `;` between them, and says how many
   ## rows they changed. Several count all together or not at all.
   on Run(sql: String) Result[Int, String] do
-    turn = next_turn(self, links, load, 1)
-    delegate count(ask(turn, plain(sql))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate count(ask(turn, plain(sql))) with (free: left, open: open + 1)
   end
 
   ## Runs a statement with values for its places, and says how many rows it changed.
   on Run[A](sql: String, values: A) Result[Int, String] do
-    turn = next_turn(self, links, load, 1)
-    delegate count(ask(turn, filled(sql, values, 0))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate count(ask(turn, filled(sql, values, 0))) with (free: left, open: open + 1)
   end
 
   ## All rows of a query, each as an `A`. Statements with `returning` give rows too.
   on Query[A](sql: String) Result[List[A], String] do
-    turn = next_turn(self, links, load, 1)
-    delegate all(ask(turn, bare(sql, 0))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate all(ask(turn, bare(sql, 0))) with (free: left, open: open + 1)
   end
 
   ## All rows of a query with values for its places, each as an `A`.
   on Query[A, B](sql: String, values: B) Result[List[A], String] do
-    turn = next_turn(self, links, load, 1)
-    delegate all(ask(turn, filled(sql, values, 0))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate all(ask(turn, filled(sql, values, 0))) with (free: left, open: open + 1)
   end
 
   ## The first row of a query, if there is any.
   on First[A](sql: String) Result[Option[A], String] do
-    turn = next_turn(self, links, load, 1)
-    delegate first(ask(turn, bare(sql, 1))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate first(ask(turn, bare(sql, 1))) with (free: left, open: open + 1)
   end
 
   ## The first row of a query with values for its places, if there is any.
   on First[A, B](sql: String, values: B) Result[Option[A], String] do
-    turn = next_turn(self, links, load, 1)
-    delegate first(ask(turn, filled(sql, values, 1))) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate first(ask(turn, filled(sql, values, 1))) with (free: left, open: open + 1)
   end
 
   ## What `transaction` sends.
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
-    turn = next_turn(self, links, load, WHOLE)
-    delegate lend(turn, work) with (load: more(load, turn))
+    turn, left = next_turn(self, free, is_closed)
+    delegate lend(turn, work) with (free: left, open: open + 1)
   end
 
-  on Done(number: Int, weight: Int) do
-    next with (load: changed(load, number, -weight))
-  end
-
-  ## Closes all connections, after everything that was sent before.
-  on Close() do
-    for link in links do
-      cast Leave on link
+  # For a statement that found none free. Whoever gives one back passes it on to the first who waits.
+  on Take Address[Wire] from caller do
+    match free do
+      [connection | rest] -> reply connection with (free: rest)
+      [] -> next with (waiting: waiting + [caller])
     end
-    stop
+  end
+
+  on Done(connection: Option[Address[Wire]]) do
+    if is_closed and open == 1 do
+      close(free)
+      close(match connection do
+        Some(connection) -> [connection]
+        None -> []
+      end)
+      stop
+    end
+    match connection do
+      None -> next with (open: open - 1)
+      Some(connection) -> match hand_over(connection, waiting) do
+        Some(rest) -> next with (open: open - 1, waiting: rest)
+        # The one that was used last comes first, so a quiet program needs only one.
+        None -> next with (open: open - 1, waiting: [], free: [connection] + free)
+      end
+    end
+  end
+
+  ## Closes all connections, after everything that was sent before. What comes later gets an `Err`.
+  on Close() do
+    if open == 0 do
+      close(free)
+      stop
+    end
+    next with (is_closed: true)
   end
 end
 
-# A transaction can take any time, so others only wait behind it if there is no other connection.
-WHOLE = 1_000
+fn hand_over(connection: Address[Wire], waiting: List[Caller[Address[Wire]]]) Option[List[Caller[Address[Wire]]]]
+fn hand_over(_, []), do: None
+fn hand_over(connection, [first | rest]) do
+  if actors.reply(first, connection) do Some(rest) else hand_over(connection, rest) end
+end
 
+fn close(connections: List[Address[Wire]]) do
+  for connection in connections do
+    cast Close on connection
+  end
+end
+
+# What a statement starts with: a connection, if one was free.
 struct Turn do
   pool: Address[Pool]
-  link: Address[Link]
-  number: Int
-  weight: Int
+  connection: Option[Address[Wire]]
+  is_closed: Bool
 end
 
-# The first of those that have the least to do, so a quiet program needs only one connection.
-fn next_turn(pool: Address[Pool], links: List[Address[Link]], load: List[Int], weight: Int) Turn do
-  least = lists.reduce(load, load[0], (a, b) -> if b < a do b else a end)
-  number = position(load, least, 0)
-  Turn(pool:, link: links[number], number:, weight:)
-end
+fn next_turn(pool: Address[Pool], free: List[Address[Wire]], is_closed: Bool) (Turn, List[Address[Wire]])
+fn next_turn(pool, [connection | rest], false), do: (Turn(pool:, connection: Some(connection), is_closed: false), rest)
+fn next_turn(pool, free, is_closed), do: (Turn(pool:, connection: None, is_closed:), free)
 
-fn position(load: List[Int], wanted: Int, at: Int) Int, do: if load[at] == wanted do at else position(load, wanted, at + 1) end
-
-fn more(load: List[Int], turn: Turn) List[Int], do: changed(load, turn.number, turn.weight)
-
-fn changed(load: List[Int], number: Int, by: Int) List[Int] do
-  lists.enumerate(load) |> lists.map(one -> do
-    i, n = one
-    if i == number do n + by else n end
-  end)
+# Does something with a connection, and gives it back.
+fn with_connection[A](turn: Turn, work: fn(Address[Wire]) Result[A, String]) Result[A, String] do
+  if turn.is_closed do
+    cast Done(None) on turn.pool
+    return Err("this pool is closed")
+  end
+  connection = match turn.connection do
+    Some(connection) -> connection
+    None -> call Take on turn.pool within time.infinity
+  end
+  done = work(connection)
+  cast Done(Some(connection)) on turn.pool
+  done
 end
 
 fn ask(turn: Turn, job: Result[Job, String]) Result[Answer, String] do
-  answer = match job do
-    Ok(job) -> known(call Do(job) on turn.link within time.infinity)
-    Err(why) -> Err(why)
-  end
-  cast Done(turn.number, turn.weight) on turn.pool
-  answer
-end
-
-fn lend[A](turn: Turn, work: fn(Address[Database]) Result[A, String]) Result[A, String] do
-  done = call Lend(work) on turn.link within time.infinity
-  cast Done(turn.number, turn.weight) on turn.pool
-  done
+  with_connection(turn, connection -> known(call Do(job?) on connection within time.infinity))
 end
 
 fn known(answer: Answer) Result[Answer, String] do
@@ -174,13 +201,8 @@ fn known(answer: Answer) Result[Answer, String] do
   end
 end
 
-# Those who want this connection stand in line here.
-server Link(settings: Settings) do
-  state line: Address[Wire] = spawn wire.Wire(settings)
-
-  on Do(job: Job) Answer, do: call Do(job) on line within time.infinity
-
-  on Lend[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+fn lend[A](turn: Turn, work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+  with_connection(turn, line -> do
     known(call Do(wire.Job(sql: "begin", place: Begins)) on line within time.infinity)?
     match work_with(line, 1, work) do
       Ok(value) -> do
@@ -192,12 +214,7 @@ server Link(settings: Settings) do
         Err(why)
       end
     end
-  end
-
-  on Leave() do
-    cast Close on line
-    stop
-  end
+  end)
 end
 
 # ---- transactions

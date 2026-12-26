@@ -253,6 +253,18 @@ test "many at once share the pool" do
   assert.is_true(time.ticks() - start >= 200)
 end
 
+test "whoever waits gets the first connection that is free" do
+  db = open("pool=2")
+  slow = tasks.async(() -> call Run("select pg_sleep(0.6)") on db within 5_000)
+  time.sleep(50)
+  start = time.ticks()
+  short = tasks.map(1..40, n -> number(db, "select #{n}")) |> results.unwrap
+  assert.equal(short, lists.map(1..40, n -> n))
+  # None of them stood behind the slow one.
+  assert.is_true(time.ticks() - start < 400)
+  assert.is_true(tasks.await(slow) |> results.is_ok)
+end
+
 test "a connection that is gone comes back" do
   db = open("pool=1")
   other = open("pool=1")
@@ -353,7 +365,11 @@ test "a pool closes" do
   both = tasks.map([1, 2], _ -> call Run("select pg_sleep(0.05)") on db)
   assert.is_true(results.is_ok(both))
   assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 2)
+  # What was sent before still counts, also if it had to wait.
+  before = lists.map(1..6, n -> tasks.async(() -> call Run("select pg_sleep(0.02), #{n}") on db))
+  time.sleep(10)
   cast Close on db
+  assert.is_true(before |> lists.map(t -> tasks.await(t)) |> lists.all(r -> results.is_ok(results.unwrap(r))))
   time.sleep(100)
   assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 0)
 end

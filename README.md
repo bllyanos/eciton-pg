@@ -106,6 +106,7 @@ nobody knows whether it was done. It is never sent twice.
   `verify-full` elsewhere. `sslrootcert=ca.pem` names the certificates to trust, if they are not those of
   the system. Without `sslmode`, nothing is encrypted.
 - `pool=20`: at most so many connections. It is 10 if nothing is said, and they are made when needed.
+  When all of them are busy, statements wait in a row, and each gets the first one that is free.
 - Whatever Postgres knows, like `statement_timeout=5000`, `search_path=shop` or `application_name=shop`.
 
 The password goes by SCRAM. MD5 is refused, and a password in the open only goes over TLS.
@@ -114,8 +115,6 @@ The password goes by SCRAM. MD5 is refused, and a password in the open only goes
 
 - `copy`, `listen` and `notify`, and reading a very large answer piece by piece: all rows are in the
   memory at once.
-- Whoever waits stands in line behind one connection of the pool, and not behind the first that gets
-  free. This matters if some statements take much longer than others.
 - Stopping a statement on the server when nobody waits for it any more, other than with
   `statement_timeout`.
 
