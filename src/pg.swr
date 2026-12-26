@@ -39,6 +39,7 @@ import pg.places
 import pg.url
 import pg.values
 import pg.wire
+import random
 import reflection
 import regex
 import results
@@ -59,6 +60,12 @@ pub protocol Database do
   on First[A](sql: String) Result[Option[A], String]
   on First[A, B](sql: String, values: B) Result[Option[A], String]
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String]
+end
+
+## Where the data of `copy_in` goes, in pieces of any size. Whoever sends faster than the server reads
+## has to wait.
+pub protocol Copy do
+  on Send(data: Bytes)
 end
 
 # ---- the pool
@@ -114,6 +121,16 @@ pub server Pool(settings: Settings) do
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate lend(turn, work) with (free: left, open: open + 1)
+  end
+
+  # What `copy_in` and `fold_copy` send. In a task, so a crash in there only leaves an `Err`.
+  on Lend[A](work: fn(Address[Wire]) Result[A, String]) Result[A, String] do
+    turn, left = next_turn(self, free, is_closed)
+    delegate with_connection(turn, line -> do
+      done = tasks.async(() -> work(line)) |> tasks.await(time.infinity)
+      cast Settle on line
+      done?
+    end) with (free: left, open: open + 1)
   end
 
   # What `listen` sends.
@@ -275,6 +292,9 @@ server Transaction(line: Address[Wire], depth: Int) do
     done
   end
 
+  # Every step of `copy_in`, `fold_copy` and `fold_rows`.
+  on Through[A](step: fn(Address[Wire]) A) A, do: step(line)
+
   on IsDone() Bool, do: true
   on Leave(), do: stop
 end
@@ -282,6 +302,244 @@ end
 fn inside(line: Address[Wire], job: Result[Job, String]) Result[Answer, String] do
   known(call Do(job? with (place: Inside)) on line within time.infinity)
 end
+
+# ---- much data
+
+# Where the steps of something longer go: to a connection that is ours for now, or through a transaction.
+type Way =
+  | Borrowed(line: Address[Wire])
+  | Within(tx: Address[Transaction])
+
+fn via[A](way: Way, step: fn(Address[Wire]) A) A do
+  match way do
+    Borrowed(line) -> step(line)
+    Within(tx) -> call Through(step) on tx within time.infinity
+  end
+end
+
+fn on_a_way[A](db: Address[Database], work: fn(Way) Result[A, String]) Result[A, String] do
+  match (actors.as(db, Transaction), actors.as(db, Pool)) do
+    (Some(tx), _) -> work(Within(tx))
+    (_, Some(pool)) -> call Lend(line -> work(Borrowed(line))) on pool within time.infinity
+    _ -> Err("only a pool and its transactions can do this")
+  end
+end
+
+fn start_copy(way: Way, sql: String, is_in: Bool) Result[Void, String] do
+  place = match way do
+    Borrowed(_) -> Alone
+    Within(_) -> Inside
+  end
+  via(way, line -> call StartCopy(sql, place, is_in) on line within time.infinity)
+end
+
+## Sends much data into a table, with `copy ... from stdin`, and says how many rows that were. `make`
+## sends it in pieces, so it can be more than the memory holds:
+##
+## ```swarm
+## #| import bytes
+## #| import pg
+## fn count(out: Address[Copy], n: Int) Result[Void, String] do
+##   if n > 1_000_000 do
+##     Ok()
+##   else
+##     cast Send(pg.line([Some("#{n}"), Some("number #{n}")])) on out
+##     count(out, n + 1)
+##   end
+## end
+##
+## fn work(db: Address[Database]) Result[Int, String] do
+##   pg.copy_in(db, "copy numbers (id, name) from stdin", out -> count(out, 1))
+## end
+## ```
+##
+## All rows count together or not at all. They do not count if `make` gives an `Err` or crashes. It runs in
+## an actor of its own, and is stopped if the server wants no more of it, as after a row that does not
+## fit. In a transaction, nothing else goes to its address until this is done.
+pub fn copy_in(db: Address[Database], sql: String, make: fn(Address[Copy]) Result[Void, String]) Result[Int, String] do
+  on_a_way(db, way -> do
+    start_copy(way, sql, true)?
+    call Begin(make) on (spawn Copier(way)) within time.infinity
+  end)
+end
+
+# Has the data go to the server, and hears how it ends. The task goes along with it.
+server Copier(way: Way) do
+  state work: Option[Task[Void]] = None
+  state waiting: Option[Caller[Result[Int, String]]] = None
+  # What came since something went to the server, the last piece in front.
+  state kept: List[Bytes] = []
+  state size: Int = 0
+
+  on Begin(make: fn(Address[Copy]) Result[Void, String]) Result[Int, String] from caller do
+    me = self
+    sending = tasks.async(() -> do
+      made = tasks.async(() -> make(me)) |> tasks.await(time.infinity)
+      cast Made(match made do
+        Ok(ended) -> ended
+        Err(why) -> Err(why)
+      end) on me
+    end)
+    next with (work: Some(sending), waiting: Some(caller))
+  end
+
+  on Send(data: Bytes) do
+    so_far = size + bytes.length(data)
+    if so_far < ENOUGH do
+      next with (kept: [data | kept], size: so_far)
+    end
+    sent = send_all(way, [data | kept])
+    if results.is_err(sent) do
+      give_up(way, waiting, results.unwrap_err(sent))
+      stop
+    end
+    next with (kept: [], size: 0)
+  end
+
+  on Made(made: Result[Void, String]) do
+    sent = if results.is_ok(made) do send_all(way, kept) else made end
+    match sent do
+      Ok(_) -> finish(waiting, count(known(end_copy(way, None))))
+      Err(why) -> give_up(way, waiting, why)
+    end
+    stop
+  end
+end
+
+# Small pieces go together, up to so many bytes.
+ENOUGH = 65_536
+
+fn send_all(way: Way, pieces: List[Bytes]) Result[Void, String] do
+  data = bytes.join(lists.reverse(pieces))
+  via(way, line -> call Piece(data) on line within time.infinity)
+end
+
+fn give_up(way: Way, waiting: Option[Caller[Result[Int, String]]], why: String) Bool do
+  end_copy(way, Some(why))
+  finish(waiting, Err(why))
+end
+
+fn end_copy(way: Way, problem: Option[String]) Answer do
+  via(way, line -> call EndCopy(problem) on line within time.infinity)
+end
+
+fn finish(waiting: Option[Caller[Result[Int, String]]], found: Result[Int, String]) Bool do
+  match waiting do
+    Some(caller) -> actors.reply(caller, found)
+    None -> false
+  end
+end
+
+## One row for `copy ... from stdin`, in the format that it has without `with (...)`: the texts of its
+## columns as Postgres writes them, and `None` for NULL. No text can break out of its place.
+pub fn line(fields: List[Option[String]]) Bytes do
+  texts = lists.map(fields, field -> match field do
+    None -> "\\N"
+    Some(text) -> text |> strings.replace("\\", "\\\\") |> strings.replace("\t", "\\t") |> strings.replace("\n", "\\n") |> strings.replace("\r", "\\r")
+  end)
+  strings.bytes(lists.join(texts, "\t") + "\n")
+end
+
+## Goes through what `copy ... to stdout` gives, piece by piece, so it can be more than the memory
+## holds. `f` gets what it made of the pieces before and the next one, and the server waits for it.
+## With an `Err` it ends at once. A piece is one or several whole rows:
+##
+## ```swarm
+## #| import bytes
+## #| import files
+## #| import pg
+## fn save(db: Address[Database], path: String) Result[Int, String] do
+##   file = files.open(path, Writing)?
+##   defer cast Close on file
+##   pg.fold_copy(db, "copy users to stdout (format csv, header)", 0, (size, piece) -> do
+##     call Write(piece) on file?
+##     Ok(size + bytes.length(piece))
+##   end)
+## end
+## ```
+##
+## In a transaction, nothing else goes to its address until this is done. If `f` ends it early there, the
+## transaction is over too.
+pub fn fold_copy[A](db: Address[Database], sql: String, first: A, f: fn(A, Bytes) Result[A, String]) Result[A, String] do
+  on_a_way(db, way -> do
+    start_copy(way, sql, false)?
+    made = fold_pieces(way, first, f)
+    # Whatever is left of it, nobody wants.
+    via(way, line -> call Settle on line within time.infinity)
+    made
+  end)
+end
+
+fn fold_pieces[A](way: Way, so_far: A, f: fn(A, Bytes) Result[A, String]) Result[A, String] do
+  match via(way, line -> call NextPiece on line within time.infinity)? do
+    Some(piece) -> fold_pieces(way, f(so_far, piece)?, f)
+    None -> Ok(so_far)
+  end
+end
+
+## Goes through the rows of a query one by one, so they can be more than the memory holds. `f` gets
+## what it made of the rows before and the next one. With an `Err` it ends at once.
+##
+## ```swarm
+## #| import pg
+## #| struct User do
+## #|   id: Int
+## #|   age: Int
+## #| end
+## fn years(db: Address[Database]) Result[Int, String] do
+##   pg.fold_rows(db, User, "select id, age from users where age > $1", 18, 0, (sum, user) -> Ok(sum + user.age))
+## end
+## ```
+##
+## The rows come in pieces of about 256 KB, and all of them are as they were at the start. With a pool, it is a
+## transaction of its own, in which `f` runs. With the address of a transaction, `f` can send other
+## statements there in between.
+pub fn fold_rows[A, B, V](db: Address[Database], of: Type[A], sql: String, values: V, first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
+  begin_fold(db, of, filled(sql, values, FIRST_ROWS), first, f)
+end
+
+## The same for a query without values.
+pub fn fold_rows[A, B](db: Address[Database], of: Type[A], sql: String, first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
+  begin_fold(db, of, bare(sql, FIRST_ROWS), first, f)
+end
+
+FIRST_ROWS = 10
+MOST_ROWS = 5_000
+# So many bytes should come at once.
+PIECE = 262_144
+
+fn begin_fold[A, B](db: Address[Database], of: Type[A], job: Result[Job, String], first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
+  match actors.as(db, Transaction) do
+    None -> transaction(db, tx -> begin_fold(tx, of, job, first, f))
+    Some(tx) -> do
+      portal = "swarm_" + bytes.to_hex(random.bytes(8))
+      answer = inside_of(tx, job? with (place: Inside, portal:))?
+      made = fold_answers(tx, of, portal, answer, answer.columns, first, f)
+      cast Through(line -> line |> cast Shut(portal)) on tx
+      made
+    end
+  end
+end
+
+fn inside_of(tx: Address[Transaction], job: Job) Result[Answer, String] do
+  known(call Through(line -> call Do(job) on line within time.infinity) on tx within time.infinity)
+end
+
+fn fold_answers[A, B](tx: Address[Transaction], of: Type[A], portal: String, answer: Answer, columns: List[Column], so_far: B, f: fn(B, A) Result[B, String]) Result[B, String] do
+  rows: List[A] = all(Ok(answer with (columns:)))?
+  now = fold_list(rows, so_far, f)?
+  if not answer.has_more do
+    return Ok(now)
+  end
+  # Large rows come one by one, and small ones many at once.
+  most = lists.length(rows) * PIECE / math.max(bytes.length(answer.rows), 1) |> math.max(1) |> math.min(MOST_ROWS)
+  more = known(call Through(line -> call More(portal, most) on line within time.infinity) on tx within time.infinity)?
+  fold_answers(tx, of, portal, more, columns, now, f)
+end
+
+fn fold_list[A, B](rows: List[A], so_far: B, f: fn(B, A) Result[B, String]) Result[B, String]
+fn fold_list([], so_far, _), do: Ok(so_far)
+fn fold_list([row | more], so_far, f), do: fold_list(more, f(so_far, row)?, f)
 
 # ---- channels
 
@@ -301,7 +559,7 @@ end
 ## #| import io
 ## #| import pg
 ## server Orders do
-##   on Notified(_, id: String), do: io.print("a new order:", id)
+##   on Notified(_: String, id: String), do: io.print("a new order:", id)
 ##   on Missed, do: io.print("look at the table again")
 ## end
 ##

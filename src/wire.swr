@@ -25,6 +25,8 @@ pub struct Job do
   place: Place = Alone
   ## At most so many rows. 0 is all of them.
   most: Int = 0
+  ## With a name, the rows after those can still be fetched, with `More`.
+  portal: String = ""
 end
 
 pub struct Column do
@@ -43,7 +45,16 @@ pub struct Answer do
   tag: String = ""
   ## `I`, or `T` in a transaction, or `E` in one that failed.
   status: String = ""
+  ## Whether there are more rows than it was asked for.
+  has_more: Bool = false
 end
+
+## A `copy` that goes on: data on its way to the server, or from there. What came and was not used
+## yet is in there.
+pub type Copying =
+  | Nothing
+  | Sends(heard: Bytes)
+  | Gets(have: Bytes, last: Option[Answer])
 
 # A statement that the server knows by a name.
 struct Known do
@@ -62,17 +73,30 @@ end
 MOST_KNOWN = 200
 PATIENCE = 10_000
 OVER = "this transaction is over already"
+BUSY = "a `copy` goes on over this connection, so it takes no statement until that is done"
+BROKE = "the connection broke in the middle of a `copy`: "
+# A larger piece goes in several messages.
+LONGEST = 1_000_000
 TEXT_WITH_ZERO = "a text of Postgres cannot have the character 0 in it"
 
 ## Keeps one connection, and makes a new one when the old one is gone.
 pub server Wire(settings: Settings) do
   state line: Option[Line] = None
   state is_over: Bool = true
+  state copying: Copying = Nothing
 
   on Do(job: Job) Answer do
     is_inside = job.place == Inside or job.place == Ends
     if is_inside and is_over do
       return failed(OVER)
+    end
+    if copying != Nothing do
+      if job.place == Inside do
+        return failed(BUSY)
+      end
+      # Whoever copied is gone, and only a new connection is sure to be in order.
+      hang_up(line)
+      reply failed(BUSY) with (line: None, is_over: true, copying: Nothing)
     end
     answer, left = if is_inside do go_on(line, job) else start(line, settings, job) end
     # Whoever says `commit` by hand would go on without a transaction.
@@ -83,11 +107,118 @@ pub server Wire(settings: Settings) do
     end
   end
 
+  ## The next rows of a statement in a transaction that began with a `portal`.
+  on More(portal: String, most: Int) Answer do
+    if is_over or line == None do
+      return failed(OVER)
+    end
+    if copying != Nothing do
+      return failed(BUSY)
+    end
+    answer, left = kept(fetch(options.unwrap(line), portal, most))
+    reply answer with (line: left, is_over: left == None)
+  end
+
+  ## Forgets the rest of its rows.
+  on Shut(portal: String) do
+    if not is_over and line != None and copying == Nothing do
+      _ = ask(options.unwrap(line).connection, message("C", b"P" + ended(portal)) + sync(), false)
+    end
+  end
+
+  ## Begins a `copy` from or to this side. Until it ends, there is nothing else on this connection.
+  on StartCopy(sql: String, place: Place, is_in: Bool) Result[Void, String] do
+    if place == Inside and is_over do
+      return Err(OVER)
+    end
+    if copying != Nothing do
+      return Err(BUSY)
+    end
+    ready_one = if place == Inside do Ok(options.unwrap(line)) else ready(line, settings) end
+    match ready_one do
+      Err(why) -> reply Err(why) with (line: None, is_over: true)
+      Ok(there) -> match open_copy(there.connection, sql, is_in) do
+        Ok(Nothing) -> reply Err(if is_in do "this is no `copy ... from stdin`" else "this is no `copy ... to stdout`" end) with (line: Some(there))
+        Ok(begun) -> reply Ok() with (line: Some(there), copying: begun)
+        # The server said no, and goes on.
+        Err((why, true)) -> reply Err(why) with (line: Some(there))
+        Err((why, false)) -> do
+          hang_up(Some(there))
+          reply Err(why) with (line: None, is_over: true)
+        end
+      end
+    end
+  end
+
+  ## Sends some data of a `copy`. An `Err` says that the server wants no more of it.
+  on Piece(data: Bytes) Result[Void, String] do
+    match (line, copying) do
+      (Some(there), Sends(heard)) -> match send_piece(there.connection, data, heard) do
+        Ok(heard) -> match lists.find(notes(heard), n -> n.kind == "E") do
+          Some(note) -> reply Err(problem(note.body)) with (copying: Sends(heard))
+          None -> reply Ok() with (copying: Sends(heard))
+        end
+        Err(why) -> do
+          hang_up(line)
+          reply Err(BROKE + why) with (line: None, is_over: true, copying: Nothing)
+        end
+      end
+      _ -> Err("this `copy` is over already")
+    end
+  end
+
+  ## All data is there, or a problem says why nothing of it counts.
+  on EndCopy(problem: Option[String]) Answer do
+    match (line, copying) do
+      (Some(there), Sends(heard)) -> do
+        last = match problem do
+          None -> message("c", b"")
+          Some(why) -> message("f", ended(strings.replace(why, "\0", "")))
+        end
+        # What it heard already may be all that it will.
+        answer, left = kept(end_copy(there, last + sync(), heard))
+        reply answer with (line: left, copying: Nothing, is_over: left == None or answer.status == "I")
+      end
+      _ -> failed("this `copy` is over already")
+    end
+  end
+
+  ## The next data of a `copy`, and `None` at its end.
+  on NextPiece() Result[Option[Bytes], String] do
+    match (line, copying) do
+      (Some(there), Gets(have, None)) -> match get_piece(there.connection, have) do
+        Ok((Some(data), have, last)) -> reply Ok(Some(data)) with (copying: Gets(have, last))
+        Ok((None, _, last)) -> reply over(last) with (copying: Nothing)
+        Err(why) -> do
+          hang_up(line)
+          reply Err(BROKE + why) with (line: None, is_over: true, copying: Nothing)
+        end
+      end
+      (_, Gets(_, last)) -> reply over(last) with (copying: Nothing)
+      _ -> Err("this `copy` is over already")
+    end
+  end
+
+  ## Whoever had this connection is done with it. If they left in the middle of something, it cannot
+  ## be used any more, and the next statement makes a new one.
+  on Settle() do
+    if copying != Nothing do
+      hang_up(line)
+      next with (line: None, is_over: true, copying: Nothing)
+    end
+  end
+
   on Close() do
     if line != None do
       cast Write(message("X", b"")) on options.unwrap(line).connection
     end
     stop
+  end
+end
+
+fn hang_up(line: Option[Line]) do
+  if line != None do
+    cast Close on options.unwrap(line).connection
   end
 end
 
@@ -153,24 +284,25 @@ pub fn message(kind: String, body: Bytes) Bytes, do: strings.bytes(kind) + <<byt
 
 pub fn ended(text: String) Bytes, do: strings.bytes(text) + b"\0"
 
-fn sync() Bytes, do: message("S", b"")
+pub fn sync() Bytes, do: message("S", b"")
 
 pub struct Note do
   kind: String
   body: Bytes
 end
 
-# All messages but the rows.
-fn notes(data: Bytes) List[Note]
-fn notes(<<b"D", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
-fn notes(<<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>>), do: [Note(kind: text(kind), body:) | notes(rest)]
-fn notes(_), do: []
+## All messages but the rows, and what a `copy` gives.
+pub fn notes(data: Bytes) List[Note]
+pub fn notes(<<b"D", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
+pub fn notes(<<b"d", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
+pub fn notes(<<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>>), do: [Note(kind: text(kind), body:) | notes(rest)]
+pub fn notes(_), do: []
 
 pub fn text(data: Bytes) String, do: strings.from_bytes(data) |> results.unwrap_or("?")
 
-# How far the whole messages go, and which one ends them: `Z` when the server is done, `G` when it
-# wants data, and nothing if more has to come.
-fn progress(data: Bytes, at: Int) (Int, String) do
+## How far the whole messages go, and which one ends them: `Z` when the server is done, `G` when it
+## wants data, and nothing if more has to come.
+pub fn progress(data: Bytes, at: Int) (Int, String) do
   match bytes.slice(data, at, at + 5) do
     <<kind: Bytes(1), size: U32>> -> do
       end_of_it = at + 1 + math.to_int(size)
@@ -186,8 +318,8 @@ fn progress(data: Bytes, at: Int) (Int, String) do
   end
 end
 
-# Sends something, and gives all that comes until the server is done.
-fn ask(connection: Address[OpenConnection], data: Bytes, is_simple: Bool) Result[Bytes, String] do
+## Sends something, and gives all that comes until the server is done.
+pub fn ask(connection: Address[OpenConnection], data: Bytes, is_simple: Bool) Result[Bytes, String] do
   call Write(data) on connection within time.infinity?
   gather(connection, is_simple, b"", [])
 end
@@ -269,8 +401,8 @@ fn bound(line: Line, job: Job, known: Known, values: List[Value], again: Bool) R
       return Ok((failed(why) with (status: status_of(job)), line))
     end
   end
-  bind = message("B", b"\0" + ended(known.name) + <<0: U16, lists.length(values): U16, data: Bytes, 0: U16>>)
-  got = ask(line.connection, bind + message("E", b"\0" + <<job.most: U32>>) + sync(), false)?
+  bind = message("B", ended(job.portal) + ended(known.name) + <<0: U16, lists.length(values): U16, data: Bytes, 0: U16>>)
+  got = ask(line.connection, bind + message("E", ended(job.portal) + <<job.most: U32>>) + sync(), false)?
   answer = answer_of(notes(got))
   if is_stale(answer) do
     line = line with (known: maps.remove(line.known, job.sql))
@@ -278,6 +410,11 @@ fn bound(line: Line, job: Job, known: Known, values: List[Value], again: Bool) R
     return if again and answer.status == "I" do prepared(line, job, values, false) else Ok((answer, line)) end
   end
   Ok((answer with (columns: known.columns, rows: got), line))
+end
+
+fn fetch(line: Line, portal: String, most: Int) Result[(Answer, Line), String] do
+  got = ask(line.connection, message("E", ended(portal) + <<most: U32>>) + sync(), false)?
+  Ok((answer_of(notes(got)) with (rows: got), line))
 end
 
 # The table changed since, or somebody between us and the server gave us another connection.
@@ -328,6 +465,7 @@ fn answer_of(said: List[Note]) Answer do
     count: tags |> lists.map(changed) |> lists.sum,
     tag: tags |> lists.reverse |> lists.first |> options.unwrap_or(""),
     status: body_of(said, "Z") |> options.unwrap_or(b"") |> text,
+    has_more: options.is_some(body_of(said, "s")),
   )
 end
 
@@ -338,7 +476,7 @@ fn changed(tag: String) Int do
   end
 end
 
-# `duplicate key value violates unique constraint "users_email_key" (23505)`
+## `duplicate key value violates unique constraint "users_email_key" (23505)`
 pub fn problem(body: Bytes) String do
   fields = text(body) |> strings.split("\0")
   field = letter -> fields |> lists.find(f -> strings.starts_with(f, letter)) |> options.unwrap_or(letter) |> regex.replace("^.", "")
@@ -383,6 +521,91 @@ fn fields_of(data: Bytes, columns: List[Column]) List[String]
 fn fields_of(<<-1: I32 | rest>>, [_ | more]), do: ["null" | fields_of(rest, more)]
 fn fields_of(<<size: I32, field: Bytes(size) | rest>>, [column | more]), do: [values.as_json(column.kind, text(field)) | fields_of(rest, more)]
 fn fields_of(_, _), do: []
+
+# ---- copy: https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-COPY
+
+# `Nothing` if it was another statement. An `Err` says whether the connection is still in order.
+fn open_copy(connection: Address[OpenConnection], sql: String, is_in: Bool) Result[Copying, (String, Bool)] do
+  if strings.contains(sql, "\0") do
+    return Err((TEXT_WITH_ZERO, true))
+  end
+  # Anything else would be done before we know that it is none.
+  if not regex.contains(strings.lower(sql), r"^\s*copy\s") do
+    return Ok(Nothing)
+  end
+  # Only this way it cannot be several statements.
+  parse = message("P", b"\0" + ended(sql) + <<0: U16>>)
+  bind = message("B", b"\0\0" + <<0: U16, 0: U16, 0: U16>>)
+  call Write(parse + bind + message("E", b"\0" + <<0: U32>>) + sync()) on connection within time.infinity |> broken?
+  wait_for_copy(connection, b"", is_in, None)
+end
+
+fn broken[A](done: Result[A, String]) Result[A, (String, Bool)], do: results.map_err(done, why -> (BROKE + why, false))
+
+fn wait_for_copy(connection: Address[OpenConnection], have: Bytes, is_in: Bool, wrong: Option[String]) Result[Copying, (String, Bool)] do
+  note, rest = next_note(connection, have, None) |> broken?
+  match note.kind do
+    "G" when is_in -> Ok(Sends(rest))
+    "H" when not is_in -> Ok(Gets(rest, None))
+    "G" -> Err(("this `copy` wants data: `pg.copy_in` sends it", false))
+    "H" -> Err(("this `copy` gives data: `pg.fold_copy` goes through it", false))
+    "E" -> wait_for_copy(connection, rest, is_in, Some(problem(note.body)))
+    "Z" -> match wrong do
+      Some(why) -> Err((why, true))
+      None -> Ok(Nothing)
+    end
+    _ -> wait_for_copy(connection, rest, is_in, wrong)
+  end
+end
+
+# Gives everything that the server said in the meantime, which is only something if it has a problem.
+fn send_piece(connection: Address[OpenConnection], data: Bytes, heard: Bytes) Result[Bytes, String] do
+  if not call IsQuiet on connection within time.infinity do
+    return Ok(heard + next_piece(connection, None)?)
+  end
+  if bytes.length(data) > LONGEST do
+    call Write(message("d", bytes.slice(data, 0, LONGEST))) on connection within time.infinity?
+    return send_piece(connection, bytes.slice(data, LONGEST, bytes.length(data)), heard)
+  end
+  if data != b"" do
+    call Write(message("d", data)) on connection within time.infinity?
+  end
+  Ok(heard)
+end
+
+fn end_copy(line: Line, last: Bytes, heard: Bytes) Result[(Answer, Line), String] do
+  call Write(last) on line.connection within time.infinity?
+  Ok((answer_of(notes(gather(line.connection, false, heard, [])?)), line))
+end
+
+# The data that came, what came of the next message, and how it ended if it did.
+fn get_piece(connection: Address[OpenConnection], have: Bytes) Result[(Option[Bytes], Bytes, Option[Answer]), String] do
+  at, last = progress(have, 0)
+  whole = bytes.slice(have, 0, at)
+  rest = bytes.slice(have, at, bytes.length(have))
+  data = bytes.join(payloads(whole))
+  # A mistake can come before the end, in another piece.
+  if lists.any(notes(whole), n -> n.kind == "E") and last != "Z" do
+    return get_piece(connection, have + next_piece(connection, None)?)
+  end
+  ended = if last == "Z" do Some(answer_of(notes(whole))) else None end
+  if data != b"" do
+    return Ok((Some(data), rest, ended))
+  end
+  if last == "Z" do Ok((None, rest, ended)) else get_piece(connection, rest + next_piece(connection, None)?) end
+end
+
+fn payloads(data: Bytes) List[Bytes]
+fn payloads(<<b"d", size: U32, body: Bytes(size - 4) | rest>>), do: [body | payloads(rest)]
+fn payloads(<<_: U8, size: U32, _: Bytes(size - 4) | rest>>), do: payloads(rest)
+fn payloads(_), do: []
+
+fn over(last: Option[Answer]) Result[Option[Bytes], String] do
+  match last do
+    Some(Answer(problem: Some(why), ..)) -> Err(why)
+    _ -> Ok(None)
+  end
+end
 
 # ---- the start
 
