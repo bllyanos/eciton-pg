@@ -769,6 +769,49 @@ pub fn connect(address: String) Result[Address[Pool], String] do
   end
 end
 
+## How the nodes of a cluster find each other through a database that all of them use:
+## `cluster.Settings(find: pg.nodes(db), ...)`. Each of them writes down where it is, in the table
+## `cluster_nodes`, and is taken off that list 30 seconds after it was last heard of.
+##
+## The address of a node is the one that Postgres sees, so nobody has to know their own. That does not
+## work through a proxy like PgBouncer, nor if other nodes cannot reach that address.
+pub fn nodes(db: Address[Pool]) fn() List[String], do: nodes(db, 7000)
+
+## The same for nodes that wait for others at another port.
+pub fn nodes(db: Address[Pool], port: Int) fn() List[String], do: () -> look_for_nodes(db, port)
+
+fn look_for_nodes(db: Address[Pool], port: Int) List[String] do
+  found = match note_node(db, port) do
+    Err(why) when code(why) == Some("42P01") -> do
+      # Another node may make the table at the same moment, and then its table is as good.
+      _ = call Run(NODES) on db
+      note_node(db, port)
+    end
+    found -> found
+  end
+  results.unwrap(found)
+end
+
+NODES = "create table if not exists cluster_nodes (address text primary key, seen timestamptz not null)"
+
+# This node, and then all of them.
+fn note_node(db: Address[Pool], port: Int) Result[List[String], String] do
+  own: Option[Option[String]] = call First("""
+    select case family(inet_client_addr()) when 6 then '[' || host(inet_client_addr()) || ']'
+      else host(inet_client_addr()) end
+  """) on db?
+  host = match own do
+    Some(Some(host)) -> host
+    _ -> return Err("Postgres does not see where this program is, as it comes over a socket in a file")
+  end
+  call Run("""
+    insert into cluster_nodes (address, seen) values ($1, now())
+    on conflict (address) do update set seen = now()
+  """, "#{host}:#{port}") on db?
+  call Run("delete from cluster_nodes where seen < now() - interval '30 seconds'") on db?
+  call Query("select address from cluster_nodes order by address") on db
+end
+
 ## The code of an `Err`, if it comes from Postgres: `23505` for a value that has to be unique and is
 ## there already. All of them: https://www.postgresql.org/docs/current/errcodes-appendix.html
 pub fn code(why: String) Option[String] do

@@ -661,3 +661,20 @@ test "fold_rows leaves room for other statements" do
 end
 
 fn repeated(text: String, times: Int) String, do: lists.map(1..times, _ -> text) |> lists.join("")
+
+test "nodes find each other in a table" do
+  db = open()
+  run(db, "drop table if exists cluster_nodes")
+  first = pg.nodes(db)
+  second = pg.nodes(db, 7001)
+  # Both at once, when there is no table yet.
+  both = lists.map([first, second], find -> tasks.async(find))
+  for one in both do
+    assert.is_true(results.is_ok(tasks.await(one, 5_000)))
+  end
+  found = first()
+  assert.equal(lists.length(found), 2)
+  assert.is_true(lists.all(found, address -> strings.ends_with(address, ":7000") or strings.ends_with(address, ":7001")))
+  run(db, "update cluster_nodes set seen = now() - interval '1 minute' where address like '%:7001'")
+  assert.equal(lists.length(first()), 1)
+end
