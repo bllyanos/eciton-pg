@@ -1,0 +1,101 @@
+# Where a database is: `postgres://name:password@host:5432/database?sslmode=require`.
+
+import bytes
+import lists
+import maps
+import options
+import regex
+import results
+import strings
+
+pub struct Settings do
+  host: String
+  port: Int = 5432
+  user: String
+  password: String = ""
+  database: String
+  ## Whether everything goes over TLS, and the server has to prove who it is.
+  is_secure: Bool = false
+  ## A file with the certificates to trust. Empty means those of the system.
+  certificates: String = ""
+  ## How many connections there are at most.
+  pool: Int = 10
+  ## What the server is told at the start, like `statement_timeout`.
+  options: List[(String, String)] = []
+end
+
+# What an error says never holds the address, as a password is in there.
+pub fn read(text: String) Result[Settings, String] do
+  parts = regex.find(text, r"^postgres(?:ql)?://(?:([^/?#]*)@)?(\[[^\]/?#]*\]|[^:/?#@]*)(?::([0-9]+))?(?:/([^?#]*))?(?:\?([^#]*))?$")
+  match parts do
+    None -> Err("an address looks like postgres://name:password@host:5432/database")
+    Some(found) -> do
+      person = part(found, 0)
+      host = part(found, 1)
+      port = part(found, 2)
+      database = part(found, 3)
+      user, password = match strings.split(person, ":") do
+        [name | more] -> (plain(name), plain(lists.join(more, ":")))
+        [] -> ("", "")
+      end
+      if user == "" do
+        return Err("the address says no user, like postgres://name@host/database")
+      end
+      if strings.contains(text, "\0") or strings.contains(text, "%00") do
+        return Err("the address has a character in it that is none")
+      end
+      start = Settings(
+        host: if host == "" do "localhost" else regex.replace(plain(host), r"^\[|\]$", "") end,
+        port: if port == "" do 5432 else options.unwrap_or(strings.parse_int(port), 0) end,
+        user:,
+        password:,
+        database: if database == "" do user else plain(database) end,
+      )
+      pairs = strings.split(part(found, 4), "&") |> lists.filter(p -> p != "")
+      take(pairs, start)
+    end
+  end
+end
+
+fn part(found: Match, i: Int) String, do: lists.get(found.groups, i) |> options.unwrap_or(None) |> options.unwrap_or("")
+
+fn take(pairs: List[String], so_far: Settings) Result[Settings, String]
+fn take([], so_far), do: Ok(so_far)
+fn take([pair | more], so_far) do
+  key, value = match strings.split(pair, "=") do
+    [key | rest] -> (plain(key), plain(lists.join(rest, "=")))
+    [] -> ("", "")
+  end
+  next_one = match key do
+    "sslmode" -> do
+      is_secure = lists.contains(["require", "verify-ca", "verify-full"], value)
+      if not is_secure and not lists.contains(["disable", "allow", "prefer"], value) do
+        return Err("there is no sslmode=#{value}")
+      end
+      so_far with (is_secure:)
+    end
+    "sslrootcert" -> so_far with (certificates: if value == "system" do "" else value end)
+    "pool" -> match strings.parse_int(value) do
+      Some(n) when n > 0 and n <= 1000 -> so_far with (pool: n)
+      _ -> do
+        return Err("a pool has 1 to 1000 connections, and not `#{value}`")
+      end
+    end
+    # Others send these along, and they mean nothing here.
+    _ when lists.contains(["channel_binding", "sslnegotiation", "gssencmode", "target_session_attrs", "connect_timeout"], key) -> so_far
+    # What is read from the server depends on these.
+    _ when lists.contains(["user", "database", "replication", "client_encoding", "datestyle", "timezone", "intervalstyle", "bytea_output"], strings.lower(key)) -> do
+      return Err("`#{key}` cannot be set behind the `?`")
+    end
+    _ -> so_far with (options: so_far.options + [(key, value)])
+  end
+  take(more, next_one)
+end
+
+# `%40` is `@`, and what is no letter then stays as it was written.
+fn plain(text: String) String do
+  regex.replace_with(text, "(?:%[0-9A-Fa-f][0-9A-Fa-f])+", found -> do
+    data = bytes.from_hex(strings.replace(found.text, "%", "")) |> results.unwrap_or(b"")
+    strings.from_bytes(data) |> results.unwrap_or(found.text)
+  end)
+end

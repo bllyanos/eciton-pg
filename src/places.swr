@@ -1,0 +1,22 @@
+# Places with names, like `:name`, which Postgres does not know.
+
+import lists
+import regex
+import strings
+
+# Texts, names in quotes, comments and casts can have a `:` in them too.
+TOKEN = "(?s:[eE]'(?:[^'\\\\]|\\\\.|'')*'|'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\\*.*?\\*/|\\$\\$.*?\\$\\$|::|:=|:[A-Za-z_][A-Za-z0-9_]*)"
+
+## The statement with `$1`, `$2` and so on, and which name each of them has.
+pub fn named(sql: String) (String, List[String]) do
+  found = regex.find_all(sql, TOKEN) |> lists.map(m -> m.text) |> lists.filter(is_place) |> lists.map(t -> strings.replace(t, ":", ""))
+  names = lists.reduce(found, [], (all, name) -> if lists.contains(all, name) do all else all + [name] end)
+  text = regex.replace_with(sql, TOKEN, m -> if is_place(m.text) do "$" + "#{number(names, strings.replace(m.text, ":", ""), 1)}" else m.text end)
+  (text, names)
+end
+
+fn is_place(token: String) Bool, do: strings.starts_with(token, ":") and token != "::" and token != ":="
+
+fn number(names: List[String], name: String, at: Int) Int
+fn number([one | more], name, at), do: if one == name do at else number(more, name, at + 1) end
+fn number([], _, _), do: 0

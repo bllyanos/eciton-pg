@@ -1,0 +1,197 @@
+# Values on their way to the server and back. Both go as the texts that Postgres writes.
+
+import bytes
+import json
+import lists
+import maps
+import options
+import regex
+import results
+import strings
+import time
+
+## What a type of Postgres is for us. Every other one is a text.
+pub type Kind =
+  | Plain
+  | Digits
+  | Truth
+  | Raw
+  | Tree
+  | Moment
+  | Many(of: Kind)
+
+## A value for a place. A Json holds every number with a decimal point as a Float, so `exact` has
+## the text of those too.
+pub struct Value do
+  data: Json
+  exact: String = ""
+end
+
+DIGITS = [20, 21, 23, 26, 700, 701, 1700]
+
+# The type of a list, and that of what is in it.
+LISTS = maps.from([(1000, 16), (1001, 17), (1005, 21), (1007, 23), (1016, 20), (1028, 26), (1021, 700), (1022, 701), (1231, 1700), (199, 114), (3807, 3802), (1115, 1114), (1185, 1184), (1002, 25), (1009, 25), (1014, 25), (1015, 25), (1182, 25), (1183, 25), (1187, 25), (2951, 25), (1041, 25)])
+
+## The kind of a type, by the number that Postgres gives it.
+pub fn kind(oid: Int) Kind
+pub fn kind(16), do: Truth
+pub fn kind(17), do: Raw
+pub fn kind(114), do: Tree
+pub fn kind(3802), do: Tree
+pub fn kind(1114), do: Moment
+pub fn kind(1184), do: Moment
+pub fn kind(oid) do
+  if lists.contains(DIGITS, oid) do
+    return Digits
+  end
+  match maps.get(LISTS, oid) do
+    Some(of) -> Many(kind(of))
+    None -> Plain
+  end
+end
+
+# ---- to the server
+
+## All values for the places `$1`, `$2` and so on.
+pub fn in_order[A](values: A) List[Value] do
+  match json.from(values) do
+    Array(items) -> exact_ones(items, values)
+    one -> exact_ones([one], [values])
+  end
+end
+
+## The values by name, if these are a struct or a map.
+pub fn by_name[A](values: A) Option[Map[String, Value]] do
+  match json.from(values) do
+    Object(fields) -> do
+      all = exact_ones(maps.values(fields), values)
+      Some(together(maps.keys(fields), all) |> maps.from)
+    end
+    _ -> None
+  end
+end
+
+fn exact_ones[A](items: List[Json], values: A) List[Value] do
+  if not lists.any(items, has_number) do
+    return lists.map(items, data -> Value(data:))
+  end
+  together(items, parts(json.write(values))) |> lists.map(both -> do
+    data, exact = both
+    Value(data:, exact:)
+  end)
+end
+
+fn has_number(value: Json) Bool
+fn has_number(Number(_)), do: true
+fn has_number(Array(items)), do: lists.any(items, has_number)
+fn has_number(Object(fields)), do: lists.any(maps.values(fields), has_number)
+fn has_number(_), do: false
+
+# The texts of what stands directly in a list or an object of JSON.
+fn parts(text: String) List[String] do
+  tokens = regex.find_all(text, "\"(?:[^\"\\\\]|\\\\.)*\"|[\\[\\]{},:]|[^\\[\\]{},:\"]+") |> lists.map(m -> m.text)
+  done, last, _ = lists.reduce(tokens, ([], [], 0), (so_far, token) -> do
+    done, now, depth = so_far
+    if token == "[" or token == "{" do
+      (done, if depth == 0 do [] else now + [token] end, depth + 1)
+    elsif token == "]" or token == "}" do
+      (done, if depth == 1 do now else now + [token] end, depth - 1)
+    elsif depth == 1 and token == "," do
+      (done + [lists.join(now, "")], [], depth)
+    elsif depth == 1 and token == ":" do
+      (done, [], depth)
+    else
+      (done, now + [token], depth)
+    end
+  end)
+  done + [lists.join(last, "")]
+end
+
+## A value as the server reads it. NULL is `None`.
+pub fn written(kind: Kind, value: Value) Result[Option[String], String]
+pub fn written(_, Value(data: Null, ..)), do: Ok(None)
+pub fn written(Tree, Value(data: Number(_), exact:)), do: Ok(Some(exact))
+pub fn written(Tree, Value(data:, exact:)), do: Ok(Some(if has_number(data) do exact else json.write(data) end))
+pub fn written(Raw, Value(data: Text(s), ..)) do
+  data = bytes.from_base64(s) |> results.map_err(_ -> "bytes go as `bytes.to_base64(data)`, and this is something else")?
+  Ok(Some("\\x" + bytes.to_hex(data)))
+end
+
+pub fn written(Moment, Value(data: Whole(n), ..)), do: Ok(Some(time.to_iso(n)))
+pub fn written(kind, Value(data: Array(items), exact:)) do
+  # Numbers look the same in a list of JSON and in one of Postgres.
+  if has_number(Array(items)) and not strings.contains(exact, "\"") do
+    return Ok(Some(strings.replace(exact, "[", "{") |> strings.replace("]", "}")))
+  end
+  inner = match kind do
+    Many(of) -> of
+    _ -> Plain
+  end
+  all = lists.map(items, data -> member(inner, data)) |> results.all?
+  Ok(Some("{" + lists.join(all, ",") + "}"))
+end
+
+pub fn written(_, Value(data: Text(s), ..)), do: Ok(Some(s))
+pub fn written(_, Value(data: Number(_), exact:)), do: Ok(Some(exact))
+pub fn written(_, Value(data:, ..)), do: Ok(Some(json.write(data)))
+
+fn member(kind: Kind, data: Json) Result[String, String] do
+  is_inner = match data do
+    Array(_) -> kind != Tree
+    _ -> false
+  end
+  match written(kind, Value(data:, exact: if has_number(data) do json.write(data) else "" end))? do
+    None -> Ok("NULL")
+    Some(text) -> Ok(if is_inner do text else "\"" + regex.replace(text, "([\"\\\\])", "\\$1") + "\"" end)
+  end
+end
+
+# ---- from the server
+
+## A text of the server as JSON.
+pub fn as_json(kind: Kind, text: String) String
+pub fn as_json(Plain, text), do: json.write(text)
+pub fn as_json(Digits, text), do: if regex.matches(text, "-?(?:NaN|Infinity)") do json.write(text) else text end
+pub fn as_json(Truth, text), do: if text == "t" do "true" else "false" end
+pub fn as_json(Tree, text), do: text
+pub fn as_json(Raw, text) do
+  digits = strings.replace(text, "\\x", "")
+  json.write(match bytes.from_hex(digits) do
+    Ok(data) -> bytes.to_base64(data)
+    Err(_) -> text
+  end)
+end
+
+pub fn as_json(Moment, text) do
+  iso = strings.replace(text, " ", "T") |> regex.replace(r"\+00$", "")
+  match time.parse_iso(iso + "Z") do
+    Some(moment) -> "#{moment}"
+    None -> json.write(text)
+  end
+end
+
+pub fn as_json(Many(of), text) do
+  inside = regex.replace(text, r"^[^{]*=", "")
+  regex.replace_with(inside, "\"(?:[^\"\\\\]|\\\\(?s:.))*\"|[{},]|[^{},\"]+", found -> match found.text do
+    "{" -> "["
+    "}" -> "]"
+    "," -> ","
+    "NULL" -> "null"
+    one when strings.starts_with(one, "\"") -> as_json(of, regex.replace(one, "^\"|\"$", "") |> regex.replace(r"\\((?s:.))", "$1"))
+    one -> as_json(of, one)
+  end)
+end
+
+## A row with nothing but the places of `items`, as a list or with names.
+pub fn row(labels: Option[List[String]], items: List[String]) String
+pub fn row(None, items), do: "[" + lists.join(items, ",") + "]"
+pub fn row(Some(labels), items) do
+  "{" + (together(labels, items) |> lists.map(both -> do
+    label, item = both
+    label + ":" + item
+  end) |> lists.join(",")) + "}"
+end
+
+fn together[A, B](one: List[A], other: List[B]) List[(A, B)]
+fn together([a | more], [b | rest]), do: [(a, b) | together(more, rest)]
+fn together(_, _), do: []

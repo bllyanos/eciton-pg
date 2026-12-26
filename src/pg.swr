@@ -1,0 +1,378 @@
+# PostgreSQL: queries whose rows are values of a type.
+#
+# ```swarm
+# #| import pg
+# #| struct User do
+# #|   id: Int
+# #|   name: String
+# #| end
+# #| fn work() Result[Void, String] do
+# db = pg.connect("postgres://app:secret@localhost/shop")?
+# call Run("create table if not exists users (id bigserial primary key, name text not null)") on db?
+# call Run("insert into users (name) values ($1)", "ada") on db?
+# users: List[User] = call Query("select id, name from users where id > $1", 0) on db?
+# #|   io.print(users)
+# #|   Ok()
+# #| end
+# ```
+#
+# Values never stand in the text of a statement: they go to the server beside it, so nobody can
+# break out of them. A tuple or a list fills `$1`, `$2` and so on, one value fills `$1`, and a
+# struct or a map fills places with names, like `:name`.
+#
+# A row becomes a struct by the names of its columns, a tuple by their order, and where there is one
+# column, that value. NULL is `None`.
+#
+# `connect` gives a pool. Each statement goes over the connection that has the least to do, so what
+# has to happen in order waits for its replies, or stands in a `transaction`.
+
+import bytes
+import crypto
+import json
+import lists
+import maps
+import math
+import options
+import pg.places
+import pg.url
+import pg.values
+import pg.wire
+import reflection
+import regex
+import results
+import strings
+import tasks
+import time
+
+## What a field is called in tables, if it has another name there: `@pg.Name("created_at")`
+## stands before it.
+pub annotation Name(value: String)
+
+## What takes statements: a pool, and a transaction.
+pub protocol Database do
+  on Run(sql: String) Result[Int, String]
+  on Run[A](sql: String, values: A) Result[Int, String]
+  on Query[A](sql: String) Result[List[A], String]
+  on Query[A, B](sql: String, values: B) Result[List[A], String]
+  on First[A](sql: String) Result[Option[A], String]
+  on First[A, B](sql: String, values: B) Result[Option[A], String]
+  on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String]
+end
+
+# ---- the pool
+
+## Some connections to one database, for every actor that has the address. `connect` makes one. It
+## can stand under a supervisor too, with the settings that `settings` gives.
+pub server Pool(settings: Settings) do
+  state links: List[Address[Link]] = lists.map(1..settings.pool, _ -> spawn Link(settings))
+  # What each of them has to do.
+  state load: List[Int] = lists.map(1..settings.pool, _ -> 0)
+
+  ## Runs statements that give no rows, one or several with `;` between them, and says how many
+  ## rows they changed. Several count all together or not at all.
+  on Run(sql: String) Result[Int, String] do
+    turn = next_turn(self, links, load, 1)
+    delegate count(ask(turn, plain(sql))) with (load: more(load, turn))
+  end
+
+  ## Runs a statement with values for its places, and says how many rows it changed.
+  on Run[A](sql: String, values: A) Result[Int, String] do
+    turn = next_turn(self, links, load, 1)
+    delegate count(ask(turn, filled(sql, values, 0))) with (load: more(load, turn))
+  end
+
+  ## All rows of a query, each as an `A`. Statements with `returning` give rows too.
+  on Query[A](sql: String) Result[List[A], String] do
+    turn = next_turn(self, links, load, 1)
+    delegate all(ask(turn, bare(sql, 0))) with (load: more(load, turn))
+  end
+
+  ## All rows of a query with values for its places, each as an `A`.
+  on Query[A, B](sql: String, values: B) Result[List[A], String] do
+    turn = next_turn(self, links, load, 1)
+    delegate all(ask(turn, filled(sql, values, 0))) with (load: more(load, turn))
+  end
+
+  ## The first row of a query, if there is any.
+  on First[A](sql: String) Result[Option[A], String] do
+    turn = next_turn(self, links, load, 1)
+    delegate first(ask(turn, bare(sql, 1))) with (load: more(load, turn))
+  end
+
+  ## The first row of a query with values for its places, if there is any.
+  on First[A, B](sql: String, values: B) Result[Option[A], String] do
+    turn = next_turn(self, links, load, 1)
+    delegate first(ask(turn, filled(sql, values, 1))) with (load: more(load, turn))
+  end
+
+  ## What `transaction` sends.
+  on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+    turn = next_turn(self, links, load, WHOLE)
+    delegate lend(turn, work) with (load: more(load, turn))
+  end
+
+  on Done(number: Int, weight: Int) do
+    next with (load: changed(load, number, -weight))
+  end
+
+  ## Closes all connections, after everything that was sent before.
+  on Close() do
+    for link in links do
+      cast Leave on link
+    end
+    stop
+  end
+end
+
+# A transaction can take any time, so others only wait behind it if there is no other connection.
+WHOLE = 1_000
+
+struct Turn do
+  pool: Address[Pool]
+  link: Address[Link]
+  number: Int
+  weight: Int
+end
+
+# The first of those that have the least to do, so a quiet program needs only one connection.
+fn next_turn(pool: Address[Pool], links: List[Address[Link]], load: List[Int], weight: Int) Turn do
+  least = lists.reduce(load, load[0], (a, b) -> if b < a do b else a end)
+  number = position(load, least, 0)
+  Turn(pool:, link: links[number], number:, weight:)
+end
+
+fn position(load: List[Int], wanted: Int, at: Int) Int, do: if load[at] == wanted do at else position(load, wanted, at + 1) end
+
+fn more(load: List[Int], turn: Turn) List[Int], do: changed(load, turn.number, turn.weight)
+
+fn changed(load: List[Int], number: Int, by: Int) List[Int] do
+  lists.enumerate(load) |> lists.map(one -> do
+    i, n = one
+    if i == number do n + by else n end
+  end)
+end
+
+fn ask(turn: Turn, job: Result[Job, String]) Result[Answer, String] do
+  answer = match job do
+    Ok(job) -> known(call Do(job) on turn.link within time.infinity)
+    Err(why) -> Err(why)
+  end
+  cast Done(turn.number, turn.weight) on turn.pool
+  answer
+end
+
+fn lend[A](turn: Turn, work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+  done = call Lend(work) on turn.link within time.infinity
+  cast Done(turn.number, turn.weight) on turn.pool
+  done
+end
+
+fn known(answer: Answer) Result[Answer, String] do
+  match answer.problem do
+    Some(why) -> Err(why)
+    None -> Ok(answer)
+  end
+end
+
+# Those who want this connection stand in line here.
+server Link(settings: Settings) do
+  state line: Address[Wire] = spawn wire.Wire(settings)
+
+  on Do(job: Job) Answer, do: call Do(job) on line within time.infinity
+
+  on Lend[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+    known(call Do(wire.Job(sql: "begin", place: Begins)) on line within time.infinity)?
+    match work_with(line, 1, work) do
+      Ok(value) -> do
+        last = known(call Do(wire.Job(sql: "commit", place: Ends)) on line within time.infinity)?
+        if last.tag == "COMMIT" do Ok(value) else Err("a statement of the transaction failed, so nothing of it counts") end
+      end
+      Err(why) -> do
+        _ = call Do(wire.Job(sql: "rollback", place: Ends)) on line within time.infinity
+        Err(why)
+      end
+    end
+  end
+
+  on Leave() do
+    cast Close on line
+    stop
+  end
+end
+
+# ---- transactions
+
+## Runs a function whose changes count all together or not at all. They count if it gives an `Ok`.
+## If it gives an `Err` or crashes, nothing has happened, and this is an `Err`. What belongs to the
+## transaction is what is sent to the address that the function gets.
+##
+## The function runs in an actor of its own, as a task does. A transaction in another one can fail
+## on its own.
+pub fn transaction[A](db: Address[Database], work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+  call Within(work) on db within time.infinity
+end
+
+fn work_with[A](line: Address[Wire], depth: Int, work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+  tx = spawn Transaction(line, depth)
+  done = tasks.async(() -> work(tx)) |> tasks.await(time.infinity)
+  # Everything that it sent there has to be done first.
+  _ = call IsDone on tx within time.infinity
+  cast Leave on tx
+  match done do
+    Ok(result) -> result
+    Err(why) -> Err(why)
+  end
+end
+
+server Transaction(line: Address[Wire], depth: Int) do
+  on Run(sql: String) Result[Int, String], do: count(inside(line, plain(sql)))
+  on Run[A](sql: String, values: A) Result[Int, String], do: count(inside(line, filled(sql, values, 0)))
+  on Query[A](sql: String) Result[List[A], String], do: all(inside(line, bare(sql, 0)))
+  on Query[A, B](sql: String, values: B) Result[List[A], String], do: all(inside(line, filled(sql, values, 0)))
+  on First[A](sql: String) Result[Option[A], String], do: first(inside(line, bare(sql, 1)))
+  on First[A, B](sql: String, values: B) Result[Option[A], String], do: first(inside(line, filled(sql, values, 1)))
+
+  on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
+    point = "swarm_#{depth}"
+    inside(line, plain("savepoint #{point}"))?
+    done = match work_with(line, depth + 1, work) do
+      Ok(value) -> do
+        released = inside(line, plain("release #{point}"))
+        if results.is_ok(released) do Ok(value) else Err(results.unwrap_err(released)) end
+      end
+      Err(why) -> Err(why)
+    end
+    if results.is_err(done) do
+      _ = inside(line, plain("rollback to #{point}; release #{point}"))
+    end
+    done
+  end
+
+  on IsDone() Bool, do: true
+  on Leave(), do: stop
+end
+
+fn inside(line: Address[Wire], job: Result[Job, String]) Result[Answer, String] do
+  known(call Do(job? with (place: Inside)) on line within time.infinity)
+end
+
+# ---- statements
+
+fn plain(sql: String) Result[Job, String], do: Ok(wire.Job(sql:))
+
+fn bare(sql: String, most: Int) Result[Job, String], do: Ok(wire.Job(sql:, values: Some([]), most:))
+
+fn filled[A](sql: String, given: A, most: Int) Result[Job, String] do
+  match values.by_name(given) do
+    None -> Ok(wire.Job(sql:, values: Some(values.in_order(given)), most:))
+    Some(found) -> do
+      names = own_names(given)
+      statement, used = places.named(sql)
+      all = lists.map(used, name -> do
+        field = options.unwrap_or(maps.get(names, name), name)
+        maps.get(found, field) |> options.ok_or("the statement wants `:#{name}`, and there is no such value")
+      end) |> results.all?
+      Ok(wire.Job(sql: statement, values: Some(all), most:))
+    end
+  end
+end
+
+fn own_names[A](_: A) Map[String, String], do: names_of(A)
+
+# What the fields of a struct with a `Name` are called in JSON.
+fn names_of[A](of: Type[A]) Map[String, String] do
+  if strings.starts_with(reflection.name(of), "Map[") do
+    return {}
+  end
+  match shape(of) do
+    Fields -> do
+      all = reflection.fields(of) |> lists.map(field -> do
+        there = options.unwrap_or(reflection.note(field, json.Name), field.name)
+        (options.unwrap_or(reflection.note(field, Name), there), there)
+      end)
+      maps.from(all)
+    end
+    _ -> {}
+  end
+end
+
+# ---- rows
+
+# How a row becomes a value: by the names of its columns, by their order, or as its only one.
+type Shape = Fields | Order | Single
+
+fn shape[A](of: Type[A]) Shape do
+  name = reflection.name(of)
+  if strings.starts_with(name, "(") do
+    return Order
+  end
+  if strings.starts_with(name, "Map[") do
+    return Fields
+  end
+  if strings.starts_with(name, "List[") or strings.starts_with(name, "Option[") or lists.contains(SIMPLE, name) do
+    return Single
+  end
+  match reflection.shapes(of) do
+    [one] when name == one.name or strings.starts_with(name, one.name + "[") -> if lists.is_empty(one.fields) do Single else Fields end
+    _ -> Single
+  end
+end
+
+SIMPLE = ["Int", "Float", "Decimal", "Bool", "String", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64"]
+
+fn count(answer: Result[Answer, String]) Result[Int, String], do: Ok(answer?.count)
+
+fn first[A](answer: Result[Answer, String]) Result[Option[A], String], do: Ok(lists.first(all(answer)?))
+
+fn all[A](answer: Result[Answer, String]) Result[List[A], String] do
+  found = answer?
+  how = shape(A)
+  width = lists.length(found.columns)
+  if width == 0 do
+    return Ok([])
+  end
+  if how == Single and width != 1 do
+    return Err("a row has #{width} columns, and #{reflection.name(A)} is only one value")
+  end
+  names = names_of(A)
+  labels = lists.map(found.columns, column -> json.write(options.unwrap_or(maps.get(names, column.name), column.name)))
+  rows = wire.rows(found.rows, found.columns, fields -> match how do
+    Fields -> values.row(Some(labels), fields)
+    Order -> values.row(None, fields)
+    Single -> lists.join(fields, "")
+  end)
+  json.read("[" + lists.join(rows, ",") + "]") |> results.map_err(why -> "a row is no #{reflection.name(A)}: #{why}")
+end
+
+# ---- the way in
+
+## What `Pool` needs to know, from an address like `connect` takes.
+pub fn settings(address: String) Result[Settings, String], do: url.read(address)
+
+## Connects to a database, at an address like `postgres://name:password@host:5432/database`. An `Err`
+## says why that does not work. Behind a `?` can stand, with `&` between them:
+##
+## - `sslmode=require`: everything goes over TLS, and the server has to prove who it is.
+##   `sslrootcert=ca.pem` names a file with the certificates to trust.
+## - `pool=20`: at most so many connections, and 10 if nothing is said. They are made when they are
+##   needed.
+## - Everything that Postgres knows, like `statement_timeout=5000` or `application_name=shop`.
+pub fn connect(address: String) Result[Address[Pool], String] do
+  db = spawn Pool(url.read(address)?)
+  match call Run("") on db within time.infinity do
+    Ok(_) -> Ok(db)
+    Err(why) -> do
+      cast Close on db
+      Err(why)
+    end
+  end
+end
+
+## The code of an `Err`, if it comes from Postgres: `23505` for a value that has to be unique and is
+## there already. All of them: https://www.postgresql.org/docs/current/errcodes-appendix.html
+pub fn code(why: String) Option[String] do
+  match regex.find(why, r"\(([0-9A-Z]{5})\)$") do
+    Some(Match(groups: [found], ..)) -> found
+    _ -> None
+  end
+end

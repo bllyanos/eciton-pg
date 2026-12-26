@@ -1,0 +1,357 @@
+# These need a Postgres that nobody else uses, as they make and drop tables: `./test.sh` starts one.
+
+import assert
+import bytes
+import json
+import lists
+import maps
+import options
+import pg
+import results
+import strings
+import system
+import tasks
+import time
+
+# Never any other database by accident.
+fn place() String do
+  match system.env("PG_PLACE") do
+    Some(place) -> place
+    None -> panic("these tests are started by ./test.sh")
+  end
+end
+
+fn open(more: String) Address[Pool], do: results.unwrap(pg.connect("postgres://postgres:p%40ss%2Fword@#{place()}?#{more}"))
+
+fn open() Address[Pool], do: open("pool=4")
+
+struct User do
+  id: Int
+  name: String
+  age: Option[Int]
+end
+
+struct NewUser do
+  name: String
+  age: Option[Int] = None
+end
+
+fn users(db: Address[Pool]), do: run(db, "drop table if exists users; create table users (id bigserial primary key, name text not null unique, age int)")
+
+fn run(db: Address[Database], sql: String) do
+  done = call Run(sql) on db
+  assert.is_true(results.is_ok(done))
+end
+
+fn number(db: Address[Database], sql: String) Int do
+  found: Result[Option[Int], String] = call First(sql) on db within 20_000
+  options.unwrap(results.unwrap(found))
+end
+
+test "rows are structs, tuples, maps and values" do
+  db = open()
+  users(db)
+  assert.equal(call Run("insert into users (name, age) values ($1, $2)", ("ada", 36)) on db, Ok(1))
+  assert.equal(call Run("insert into users (name, age) values (:name, :age)", NewUser(name: "bob")) on db, Ok(1))
+  all: Result[List[User], String] = call Query("select * from users order by id") on db
+  assert.equal(all, Ok([User(id: 1, name: "ada", age: Some(36)), User(id: 2, name: "bob", age: None)]))
+  pairs: Result[List[(String, Option[Int])], String] = call Query("select name, age from users order by name desc") on db
+  assert.equal(pairs, Ok([("bob", None), ("ada", Some(36))]))
+  names: Result[List[String], String] = call Query("select name from users where id = any($1) order by 1", [[1, 2, 9]]) on db
+  assert.equal(names, Ok(["ada", "bob"]))
+  by_name: Result[List[Map[String, Int]], String] = call Query("select 1 as a, 2 as b") on db
+  assert.equal(by_name, Ok([{"a": 1, "b": 2}]))
+  none: Result[Option[User], String] = call First("select * from users where name = $1", "eve") on db
+  assert.equal(none, Ok(None))
+  added: Result[Option[Int], String] = call First("insert into users (name) values ($1) returning id", "eve") on db
+  assert.equal(added, Ok(Some(3)))
+  assert.equal(call Run("update users set age = 1; delete from users where id > 1") on db, Ok(5))
+  assert.equal(number(db, "select count(*) from users"), 1)
+end
+
+# What goes in comes back the same.
+fn same[A](db: Address[Pool], kind: String, value: A) do
+  back: Result[Option[A], String] = call First("select $1::#{kind}", [value]) on db
+  assert.equal(back, Ok(Some(value)))
+end
+
+type Mood = Happy | Sad
+
+test "values keep what they are" do
+  db = open()
+  same(db, "int8", -9_223_372_036_854_775_807)
+  same(db, "int2", 7)
+  same(db, "float8", 0.1)
+  same(db, "float8", 1.5e300)
+  same(db, "numeric", Decimal("12345678901234567890.123456789"))
+  same(db, "bool", true)
+  same(db, "bool", false)
+  for text in ["", "ada", "it's \"quoted\" \\ and\nmore\t", "héllo 🎉", "$1 :name -- /*", "NULL", "{a,b}"] do
+    same(db, "text", text)
+    same(db, "jsonb", text)
+    same(db, "text[]", [text, "x", text])
+  end
+  empty: List[Int] = []
+  same(db, "int[]", empty)
+  same(db, "int[]", [[1, 2], [3, 4]])
+  same(db, "int[]", [Some(1), None])
+  same(db, "text[]", [Some("NULL"), None])
+  same(db, "float8[]", [1.5, 2.0])
+  same(db, "numeric[]", [Decimal("1.10"), Decimal("12345678901234567890.5")])
+  same(db, "bool[]", [true, false])
+  same(db, "jsonb", Decimal("12345678901234567890.123"))
+  same(db, "jsonb[]", [{"a": "}\","}, {"b": "\\"}])
+  same(db, "json", [1, 2])
+  same(db, "timestamptz", 1_782_000_000_123)
+  same(db, "timestamp", -86_400_000)
+  same(db, "timestamptz[]", [0, 1_782_000_000_000])
+  same(db, "uuid", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+  same(db, "date", "2026-12-26")
+  same(db, "text", Happy)
+  data = bytes.to_base64(b"\0\x01\xff")
+  same(db, "bytea", data)
+  same(db, "bytea[]", [data])
+  missing: Option[Int] = None
+  nothing: Result[Option[Option[Int]], String] = call First("select $1::int", [missing]) on db
+  assert.equal(nothing, Ok(Some(None)))
+  inside: Result[Option[(Map[String, List[Int]], User)], String] = call First("select $1::jsonb, $2::jsonb", ({"a": [1, 2], "b": []}, User(id: 1, name: "x", age: None))) on db
+  assert.equal(inside, Ok(Some(({"a": [1, 2], "b": []}, User(id: 1, name: "x", age: None)))))
+  size: Result[Option[Int], String] = call First("select length($1::bytea)", data) on db
+  assert.equal(size, Ok(Some(3)))
+  # As the server sees it, and not only the same both ways.
+  texts: Result[Option[(String, String, String)], String] = call First("select ($1::timestamptz)::text, ($2::int[])::text, ($3::jsonb)::text", (0, [1, 2], {"a": 1.5})) on db
+  assert.equal(texts, Ok(Some(("1970-01-01 00:00:00+00", "{1,2}", "{\"a\": 1.5}"))))
+end
+
+struct Post do
+  @pg.Name("post_id")
+  id: Int
+  @json.Name("the_title")
+  title: String
+end
+
+test "fields can have other names in tables" do
+  db = open()
+  post = Post(id: 4, title: "x")
+  back: Result[Option[Post], String] = call First("select :post_id::int as post_id, :the_title::text as the_title", post) on db
+  assert.equal(back, Ok(Some(post)))
+end
+
+test "places with names are only where they are meant" do
+  db = open()
+  sql = "select ':a' || $$:a$$ || \":a\"::text || :b::text /* :c */ || :b as \":d\" from (select 'x'::text as \":a\") t -- :e"
+  back: Result[Option[String], String] = call First(sql, {"a": "no", "b": "yes"}) on db
+  assert.equal(back, Ok(Some(":a:axyesyes")))
+  wrong: Result[Option[String], String] = call First("select :nobody", {"a": 1}) on db
+  assert.equal(wrong, Err("the statement wants `:nobody`, and there is no such value"))
+end
+
+test "mistakes are an Err, and the connection goes on" do
+  db = open("pool=1")
+  users(db)
+  run(db, "insert into users (name) values ('ada')")
+  twice = call Run("insert into users (name) values ($1)", "ada") on db |> results.unwrap_err
+  assert.equal(twice, "duplicate key value violates unique constraint \"users_name_key\" (23505)")
+  assert.equal(pg.code(twice), Some("23505"))
+  assert.equal(pg.code("anything (else)"), None)
+  assert.equal(call Run("selec 1") on db, Err("syntax error at or near \"selec\" (42601)"))
+  assert.equal(call Run("select $1::int", (1, 2)) on db, Err("the statement has 1 places for values, and got 2"))
+  assert.equal(call Run("select $1::int", "a") on db, Err("invalid input syntax for type integer: \"a\" (22P02)"))
+  assert.equal(call Run("select $1::bytea", "?") on db, Err("$1: bytes go as `bytes.to_base64(data)`, and this is something else"))
+  assert.equal(call Run("select $1::text", "a\0b") on db, Err("$1: a text of Postgres cannot have the character 0 in it"))
+  assert.equal(call Run("select 1\0; drop table users") on db, Err("a text of Postgres cannot have the character 0 in it"))
+  wide: Result[List[Int], String] = call Query("select 1, 2") on db
+  assert.equal(wide, Err("a row has 2 columns, and Int is only one value"))
+  null: Result[List[Int], String] = call Query("select null::int") on db
+  assert.is_true(strings.starts_with(results.unwrap_err(null), "a row is no Int: [0]: expected"))
+  simple = call Run("copy users from stdin") on db |> results.unwrap_err
+  assert.is_true(strings.contains(simple, "does not work here"))
+  none: List[Int] = []
+  extended = call Run("copy users from stdin", none) on db |> results.unwrap_err
+  assert.is_true(strings.contains(extended, "does not work here"))
+  assert.equal(call Run("begin") on db, Err("a statement cannot leave a transaction open: `pg.transaction` makes one"))
+  assert.equal(call Run("") on db, Ok(0))
+  assert.equal(number(db, "select count(*) from users"), 1)
+end
+
+test "nobody breaks out of a value" do
+  db = open()
+  users(db)
+  name = "'; drop table users; --"
+  assert.equal(call Run("insert into users (name) values ($1)", name) on db, Ok(1))
+  back: Result[Option[String], String] = call First("select name from users where name = $1", name) on db
+  assert.equal(back, Ok(Some(name)))
+end
+
+fn add(db: Address[Database], name: String) Result[Int, String], do: call Run("insert into users (name) values ($1)", name) on db
+
+test "a transaction counts as a whole or not at all" do
+  db = open()
+  users(db)
+  count = () -> number(db, "select count(*) from users")
+  done = pg.transaction(db, tx -> do
+    add(tx, "a")?
+    assert.equal(count(), 0)
+    cast Run("insert into users (name) values ('b')") on tx
+    Ok("done")
+  end)
+  assert.equal(done, Ok("done"))
+  assert.equal(count(), 2)
+
+  failed: Result[Int, String] = pg.transaction(db, tx -> do
+    add(tx, "c")?
+    Err("changed my mind")
+  end)
+  assert.equal(failed, Err("changed my mind"))
+  crashed: Result[Int, String] = pg.transaction(db, tx -> do
+    add(tx, "d")?
+    panic("oh no")
+  end)
+  assert.equal(crashed, Err("a task crashed: oh no"))
+  ignored = pg.transaction(db, tx -> do
+    add(tx, "e")?
+    _ = add(tx, "a")
+    Ok(1)
+  end)
+  assert.equal(ignored, Err("a statement of the transaction failed, so nothing of it counts"))
+  by_hand = pg.transaction(db, tx -> call Run("insert into users (name) values ('f'); rollback") on tx)
+  assert.equal(by_hand, Err("`commit` and `rollback` belong to `pg.transaction`"))
+  after_that = pg.transaction(db, tx -> do
+    _ = call Run("rollback") on tx
+    _ = add(tx, "g")
+    Ok(1)
+  end)
+  assert.equal(after_that, Err("this transaction is over already"))
+  assert.equal(count(), 2)
+end
+
+test "a transaction in another one fails on its own" do
+  db = open()
+  users(db)
+  done = pg.transaction(db, tx -> do
+    add(tx, "a")?
+    inner = pg.transaction(tx, inner -> do
+      add(inner, "b")?
+      add(inner, "a")
+    end)
+    assert.equal(pg.code(results.unwrap_err(inner)), Some("23505"))
+    pg.transaction(tx, inner -> pg.transaction(inner, deep -> add(deep, "c")))
+  end)
+  assert.equal(done, Ok(1))
+  names: Result[List[String], String] = call Query("select name from users order by 1") on db
+  assert.equal(names, Ok(["a", "c"]))
+end
+
+test "many at once share the pool" do
+  db = open("pool=3")
+  start = time.ticks()
+  backends = 1..30 |> tasks.map(_ -> number(db, "select pg_backend_pid() from pg_sleep(0.02)")) |> results.unwrap
+  different = backends |> lists.map(pid -> (pid, 1)) |> maps.from |> maps.length
+  assert.equal(different, 3)
+  assert.is_true(time.ticks() - start >= 200)
+end
+
+test "a connection that is gone comes back" do
+  db = open("pool=1")
+  other = open("pool=1")
+  pid = number(db, "select pg_backend_pid()")
+  run(other, "select pg_terminate_backend(#{pid})")
+  time.sleep(50)
+  assert.equal(number(db, "select 1"), 1)
+  # In the middle of something nobody knows how far it was.
+  itself = call Run("select pg_terminate_backend(pg_backend_pid())") on db |> results.unwrap_err
+  assert.is_true(strings.contains(itself, "(57P01)") or strings.contains(itself, "the connection broke"))
+  broken = pg.transaction(db, tx -> do
+    _ = call Run("select pg_terminate_backend(pg_backend_pid())") on tx
+    _ = call Run("select 1") on tx
+    Ok(1)
+  end)
+  assert.equal(broken, Err("this transaction is over already"))
+  assert.equal(number(db, "select 1"), 1)
+end
+
+test "a statement stays right when its table changes" do
+  db = open("pool=1")
+  run(db, "drop table if exists things; create table things (a int); insert into things values (1)")
+  rows = () -> do
+    found: Result[List[Map[String, Int]], String] = call Query("select * from things") on db
+    found
+  end
+  assert.equal(rows(), Ok([{"a": 1}]))
+  run(db, "alter table things add column b int default 2")
+  assert.equal(rows(), Ok([{"a": 1, "b": 2}]))
+end
+
+test "very many different statements do not pile up" do
+  db = open("pool=1")
+  for n in 1..450 do
+    assert.equal(number(db, "select #{n}"), n)
+  end
+  assert.is_true(number(db, "select count(*) from pg_prepared_statements") <= 200)
+end
+
+test "large values and many rows" do
+  db = open()
+  long: Result[Option[String], String] = call First("select repeat('0123456789', 200000)") on db within 20_000
+  text = options.unwrap(results.unwrap(long))
+  assert.equal(strings.length(text), 2_000_000)
+  back: Result[Option[Int], String] = call First("select length($1::text)", text) on db within 20_000
+  assert.equal(back, Ok(Some(2_000_000)))
+  rows: Result[List[(Int, String)], String] = call Query("select n, 'row ' || n from generate_series(1, 50000) n") on db within 20_000
+  assert.equal(results.unwrap(rows) |> lists.map(r -> do
+    n, _ = r
+    n
+  end) |> lists.sum, 1_250_025_000)
+  assert.equal(number(db, "select n from generate_series(1, 3000000) n"), 1)
+end
+
+test "options go to the server" do
+  db = open("statement_timeout=50&application_name=my%20shop")
+  name: Result[Option[String], String] = call First("select current_setting('application_name')") on db
+  assert.equal(name, Ok(Some("my shop")))
+  slow = call Run("select pg_sleep(2)") on db |> results.unwrap_err
+  assert.equal(pg.code(slow), Some("57014"))
+end
+
+fn is_secret(db: Address[Pool]) Bool do
+  found: Result[Option[Bool], String] = call First("select ssl from pg_stat_ssl where pid = pg_backend_pid()") on db
+  options.unwrap(results.unwrap(found))
+end
+
+test "TLS, and who is trusted" do
+  ca = system.env("PG_CA") |> options.unwrap
+  assert.is_true(is_secret(open("sslmode=require&sslrootcert=#{ca}")))
+  assert.is_true(not is_secret(open()))
+  stranger = pg.connect("postgres://postgres:x@#{place()}?sslmode=require") |> results.unwrap_err
+  assert.is_true(strings.contains(stranger, "unknownissuer"))
+  # The certificate is for `localhost`.
+  other = strings.replace(place(), "localhost", "127.0.0.1")
+  wrong = pg.connect("postgres://postgres:x@#{other}?sslmode=require&sslrootcert=#{ca}") |> results.unwrap_err
+  assert.is_true(strings.contains(wrong, "not valid for name"))
+  clear = pg.connect("postgres://clear:open@#{place()}?sslmode=require&sslrootcert=#{ca}&pool=1")
+  assert.is_true(is_secret(results.unwrap(clear)))
+end
+
+fn refused(address: String) String, do: pg.connect(address) |> results.unwrap_err
+
+test "logins that go wrong" do
+  assert.is_true(strings.contains(refused("postgres://postgres:wrong@#{place()}"), "password authentication failed for user \"postgres\" (28P01)"))
+  assert.is_true(strings.contains(refused("postgres://clear:open@#{place()}"), "wants the password in the open"))
+  assert.is_true(strings.contains(refused("postgres://old:old@#{place()}"), "by MD5"))
+  assert.is_true(strings.contains(refused("postgres://postgres:p%40ss%2Fword@#{place()}_none"), "does not exist"))
+  assert.is_true(strings.contains(refused("postgres://a@localhost:1/b"), "connection refused"))
+  for address in ["mysql://a:geheim@b/c", "postgres://localhost/b", "postgres://a:geheim@b/c?pool=0", "postgres://a:geheim@b/c?sslmode=maybe", "postgres://a:geheim@b/c?TimeZone=x", "postgres://a:geheim@b:x/c"] do
+    assert.is_true(not strings.contains(refused(address), "geheim"))
+  end
+end
+
+test "a pool closes" do
+  db = open("pool=2&application_name=closes")
+  other = open("pool=1")
+  both = tasks.map([1, 2], _ -> call Run("select pg_sleep(0.05)") on db)
+  assert.is_true(results.is_ok(both))
+  assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 2)
+  cast Close on db
+  time.sleep(100)
+  assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 0)
+end

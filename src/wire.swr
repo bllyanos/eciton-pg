@@ -1,0 +1,497 @@
+# One connection, in the protocol 3.0 of Postgres.
+
+import bytes
+import crypto
+import lists
+import maps
+import math
+import options
+import pg.url
+import pg.values
+import random
+import regex
+import results
+import strings
+import tcp
+import time
+
+## Where a statement stands: in no transaction, at the start or the end of one, or in there.
+pub type Place = Alone | Begins | Inside | Ends
+
+## A statement. Without `values` it can be several, with `;` between them.
+pub struct Job do
+  sql: String
+  values: Option[List[Value]] = None
+  place: Place = Alone
+  ## At most so many rows. 0 is all of them.
+  most: Int = 0
+end
+
+pub struct Column do
+  name: String
+  kind: Kind
+end
+
+## What came back. The rows are still as the server sent them.
+pub struct Answer do
+  problem: Option[String] = None
+  columns: List[Column] = []
+  rows: Bytes = b""
+  ## How many rows it changed.
+  count: Int = 0
+  ## What the last statement was.
+  tag: String = ""
+  ## `I`, or `T` in a transaction, or `E` in one that failed.
+  status: String = ""
+end
+
+# A statement that the server knows by a name.
+struct Known do
+  name: String
+  places: List[Kind]
+  columns: List[Column]
+end
+
+struct Line do
+  connection: Address[OpenConnection]
+  known: Map[String, Known] = {}
+  count: Int = 0
+end
+
+# So many statements are kept.
+MOST_KNOWN = 200
+PATIENCE = 10_000
+OVER = "this transaction is over already"
+TEXT_WITH_ZERO = "a text of Postgres cannot have the character 0 in it"
+
+## Keeps one connection, and makes a new one when the old one is gone.
+pub server Wire(settings: Settings) do
+  state line: Option[Line] = None
+  state is_over: Bool = true
+
+  on Do(job: Job) Answer do
+    is_inside = job.place == Inside or job.place == Ends
+    if is_inside and is_over do
+      return failed(OVER)
+    end
+    answer, left = if is_inside do go_on(line, job) else start(line, settings, job) end
+    # Whoever says `commit` by hand would go on without a transaction.
+    if job.place == Inside and answer.problem == None and answer.status == "I" do
+      reply failed("`commit` and `rollback` belong to `pg.transaction`") with (line: left, is_over: true)
+    else
+      reply answer with (line: left, is_over: answer.status == "I" or left == None)
+    end
+  end
+
+  on Close() do
+    if line != None do
+      cast Write(message("X", b"")) on options.unwrap(line).connection
+    end
+    stop
+  end
+end
+
+fn failed(why: String) Answer, do: Answer(problem: Some(why))
+
+fn go_on(line: Option[Line], job: Job) (Answer, Option[Line])
+fn go_on(None, _), do: (failed(OVER), None)
+fn go_on(Some(line), job), do: kept(run(line, job))
+
+fn start(line: Option[Line], settings: Settings, job: Job) (Answer, Option[Line]) do
+  match ready(line, settings) do
+    Err(why) -> (failed(why), None)
+    Ok(line) -> do
+      answer, line = kept(run(line, job))
+      match line do
+        # It would belong to whoever comes next.
+        Some(there) when job.place == Alone and answer.status != "I" -> do
+          _, line = kept(run(there, Job(sql: "rollback")))
+          why = options.unwrap_or(answer.problem, "a statement cannot leave a transaction open: `pg.transaction` makes one")
+          (answer with (problem: Some(why)), line)
+        end
+        _ -> (answer, line)
+      end
+    end
+  end
+end
+
+# A connection that broke is gone, and nobody knows how far the server was.
+fn kept(done: Result[(Answer, Line), String]) (Answer, Option[Line])
+fn kept(Ok(both)) do
+  answer, line = both
+  (answer, Some(line))
+end
+
+fn kept(Err(why)), do: (failed("the connection broke, so the statement may be done or not: " + why), None)
+
+fn ready(line: Option[Line], settings: Settings) Result[Line, String] do
+  if line != None do
+    there = options.unwrap(line)
+    if call IsQuiet on there.connection do
+      return Ok(there)
+    end
+    cast Close on there.connection
+  end
+  connection = tcp.open(settings.host, settings.port)?
+  match greet(connection, settings) do
+    Ok(_) -> Ok(Line(connection:))
+    Err(why) -> do
+      cast Close on connection
+      Err("cannot connect to the database at #{settings.host}:#{settings.port}: #{why}")
+    end
+  end
+end
+
+# ---- messages
+
+fn message(kind: String, body: Bytes) Bytes, do: strings.bytes(kind) + <<bytes.length(body) + 4: U32, body: Bytes>>
+
+fn ended(text: String) Bytes, do: strings.bytes(text) + b"\0"
+
+fn sync() Bytes, do: message("S", b"")
+
+struct Note do
+  kind: String
+  body: Bytes
+end
+
+# All messages but the rows.
+fn notes(data: Bytes) List[Note]
+fn notes(<<b"D", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
+fn notes(<<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>>), do: [Note(kind: text(kind), body:) | notes(rest)]
+fn notes(_), do: []
+
+fn text(data: Bytes) String, do: strings.from_bytes(data) |> results.unwrap_or("?")
+
+# How far the whole messages go, and which one ends them: `Z` when the server is done, `G` when it
+# wants data, and nothing if more has to come.
+fn progress(data: Bytes, at: Int) (Int, String) do
+  match bytes.slice(data, at, at + 5) do
+    <<kind: Bytes(1), size: U32>> -> do
+      end_of_it = at + 1 + math.to_int(size)
+      if end_of_it > bytes.length(data) do
+        (at, "")
+      elsif kind == b"Z" or kind == b"G" do
+        (end_of_it, text(kind))
+      else
+        progress(data, end_of_it)
+      end
+    end
+    _ -> (at, "")
+  end
+end
+
+# Sends something, and gives all that comes until the server is done.
+fn ask(connection: Address[OpenConnection], data: Bytes, is_simple: Bool) Result[Bytes, String] do
+  call Write(data) on connection within time.infinity?
+  gather(connection, is_simple, b"", [])
+end
+
+fn gather(connection: Address[OpenConnection], is_simple: Bool, have: Bytes, done: List[Bytes]) Result[Bytes, String] do
+  at, last = progress(have, 0)
+  done = if at == 0 do done else lists.append(done, bytes.slice(have, 0, at)) end
+  rest = bytes.slice(have, at, bytes.length(have))
+  if last == "Z" do
+    return Ok(bytes.join(done))
+  end
+  if last == "G" do
+    no = message("f", ended("`copy from stdin` does not work here"))
+    # It did not listen to the one before.
+    call Write(if is_simple do no else no + sync() end) on connection within time.infinity?
+    return gather(connection, is_simple, rest, done)
+  end
+  gather(connection, is_simple, rest + next_piece(connection, None)?, done)
+end
+
+fn next_piece(connection: Address[OpenConnection], limit: Option[Int]) Result[Bytes, String] do
+  piece = match limit do
+    Some(ms) -> call Read(ms) on connection within time.infinity?
+    None -> call Read on connection within time.infinity?
+  end
+  options.ok_or(piece, "the server closed it")
+end
+
+# ---- statements
+
+fn run(line: Line, job: Job) Result[(Answer, Line), String] do
+  if strings.contains(job.sql, "\0") do
+    return Ok((failed(TEXT_WITH_ZERO) with (status: status_of(job)), line))
+  end
+  match job.values do
+    None -> do
+      said = notes(ask(line.connection, message("Q", ended(job.sql)), true)?)
+      Ok((answer_of(said), line))
+    end
+    Some(values) -> prepared(line, job, values, true)
+  end
+end
+
+# For what never got to the server.
+fn status_of(job: Job) String, do: if job.place == Alone do "I" else "T" end
+
+fn prepared(line: Line, job: Job, values: List[Value], again: Bool) Result[(Answer, Line), String] do
+  match maps.get(line.known, job.sql) do
+    None -> do
+      line = make_room(line, job)?
+      name = "s#{line.count}"
+      parse = message("P", ended(name) + ended(job.sql) + <<0: U16>>)
+      said = notes(ask(line.connection, parse + message("D", b"S" + ended(name)) + sync(), false)?)
+      answer = answer_of(said)
+      line = line with (count: line.count + 1)
+      if answer.problem != None do
+        return Ok((answer, line))
+      end
+      known = Known(name:, places: places_of(said), columns: columns_of(said))
+      bound(line with (known: maps.put(line.known, job.sql, known)), job, known, values, false)
+    end
+    Some(known) -> bound(line, job, known, values, again)
+  end
+end
+
+# Programs that write values into their statements would fill the memory of the server.
+fn make_room(line: Line, job: Job) Result[Line, String] do
+  if maps.length(line.known) < MOST_KNOWN or job.place == Inside do
+    return Ok(line)
+  end
+  _ = ask(line.connection, message("Q", ended("deallocate all")), true)?
+  Ok(line with (known: {}))
+end
+
+fn bound(line: Line, job: Job, known: Known, values: List[Value], again: Bool) Result[(Answer, Line), String] do
+  data = match filled(known.places, values) do
+    Ok(data) -> data
+    Err(why) -> do
+      return Ok((failed(why) with (status: status_of(job)), line))
+    end
+  end
+  bind = message("B", b"\0" + ended(known.name) + <<0: U16, lists.length(values): U16, data: Bytes, 0: U16>>)
+  got = ask(line.connection, bind + message("E", b"\0" + <<job.most: U32>>) + sync(), false)?
+  answer = answer_of(notes(got))
+  if is_stale(answer) do
+    line = line with (known: maps.remove(line.known, job.sql))
+    # Nothing was done yet, so it can be said once more, unless a transaction failed by it.
+    return if again and answer.status == "I" do prepared(line, job, values, false) else Ok((answer, line)) end
+  end
+  Ok((answer with (columns: known.columns, rows: got), line))
+end
+
+# The table changed since, or somebody between us and the server gave us another connection.
+fn is_stale(answer: Answer) Bool do
+  why = options.unwrap_or(answer.problem, "")
+  strings.contains(why, "cached plan must not change result type") or regex.contains(why, r"\(26000\)$")
+end
+
+fn filled(places: List[Kind], values: List[Value]) Result[Bytes, String] do
+  if lists.length(places) != lists.length(values) do
+    return Err("the statement has #{lists.length(places)} places for values, and got #{lists.length(values)}")
+  end
+  parts = fill(places, values, 1) |> results.all?
+  Ok(bytes.join(parts))
+end
+
+fn fill(places: List[Kind], values: List[Value], number: Int) List[Result[Bytes, String]]
+fn fill([kind | kinds], [value | more], number), do: [fill_one(kind, value, number) | fill(kinds, more, number + 1)]
+fn fill(_, _, _), do: []
+
+fn fill_one(kind: Kind, value: Value, number: Int) Result[Bytes, String] do
+  match values.written(kind, value) |> results.map_err(why -> "$#{number}: #{why}")? do
+    None -> Ok(<<-1: I32>>)
+    Some(text) -> do
+      if strings.contains(text, "\0") do
+        return Err("$#{number}: #{TEXT_WITH_ZERO}")
+      end
+      data = strings.bytes(text)
+      Ok(<<bytes.length(data): I32, data: Bytes>>)
+    end
+  end
+end
+
+fn body_of(said: List[Note], kind: String) Option[Bytes] do
+  match lists.find(said, n -> n.kind == kind) do
+    Some(note) -> Some(note.body)
+    None -> None
+  end
+end
+
+fn answer_of(said: List[Note]) Answer do
+  tags = said |> lists.filter(n -> n.kind == "C") |> lists.map(n -> text(n.body) |> strings.replace("\0", ""))
+  Answer(
+    problem: match body_of(said, "E") do
+      Some(body) -> Some(problem(body))
+      None -> None
+    end,
+    count: tags |> lists.map(changed) |> lists.sum,
+    tag: tags |> lists.reverse |> lists.first |> options.unwrap_or(""),
+    status: body_of(said, "Z") |> options.unwrap_or(b"") |> text,
+  )
+end
+
+fn changed(tag: String) Int do
+  match strings.split(tag, " ") do
+    ["SELECT" | _] -> 0
+    words -> lists.reverse(words) |> lists.first |> options.unwrap_or("") |> strings.parse_int |> options.unwrap_or(0)
+  end
+end
+
+# `duplicate key value violates unique constraint "users_email_key" (23505)`
+fn problem(body: Bytes) String do
+  fields = text(body) |> strings.split("\0")
+  field = letter -> fields |> lists.find(f -> strings.starts_with(f, letter)) |> options.unwrap_or(letter) |> regex.replace("^.", "")
+  "#{field("M")} (#{field("C")})"
+end
+
+fn places_of(said: List[Note]) List[Kind] do
+  match body_of(said, "t") do
+    Some(<<_: U16 | rest>>) -> numbers(rest)
+    _ -> []
+  end
+end
+
+fn numbers(data: Bytes) List[Kind]
+fn numbers(<<oid: U32 | rest>>), do: [values.kind(math.to_int(oid)) | numbers(rest)]
+fn numbers(_), do: []
+
+fn columns_of(said: List[Note]) List[Column] do
+  match body_of(said, "T") do
+    Some(<<_: U16 | rest>>) -> columns(rest)
+    _ -> []
+  end
+end
+
+fn columns(data: Bytes) List[Column] do
+  match bytes.find(data, b"\0") do
+    None -> []
+    Some(at) -> match bytes.slice(data, at + 1, bytes.length(data)) do
+      <<_: Bytes(6), oid: U32, _: Bytes(8) | rest>> -> [Column(name: text(bytes.slice(data, 0, at)), kind: values.kind(math.to_int(oid))) | columns(rest)]
+      _ -> []
+    end
+  end
+end
+
+## Every row of an answer, with the texts of its fields as JSON.
+pub fn rows[A](data: Bytes, columns: List[Column], f: fn(List[String]) A) List[A]
+pub fn rows(<<b"D", size: U32, _: U16, fields: Bytes(size - 6) | rest>>, columns, f), do: [f(fields_of(fields, columns)) | rows(rest, columns, f)]
+pub fn rows(<<_: U8, size: U32, _: Bytes(size - 4) | rest>>, columns, f), do: rows(rest, columns, f)
+pub fn rows(_, _, _), do: []
+
+fn fields_of(data: Bytes, columns: List[Column]) List[String]
+fn fields_of(<<-1: I32 | rest>>, [_ | more]), do: ["null" | fields_of(rest, more)]
+fn fields_of(<<size: I32, field: Bytes(size) | rest>>, [column | more]), do: [values.as_json(column.kind, text(field)) | fields_of(rest, more)]
+fn fields_of(_, _), do: []
+
+# ---- the start
+
+fn greet(connection: Address[OpenConnection], settings: Settings) Result[Void, String] do
+  if settings.is_secure do
+    call Write(<<8: U32, 80877103: U32>>) on connection?
+    # Exactly one letter: more could be from somebody in between.
+    if next_piece(connection, Some(PATIENCE))? != b"S" do
+      return Err("the server has no TLS")
+    end
+    if settings.certificates == "" do
+      call Secure(settings.host) on connection within time.infinity?
+    else
+      call Secure(settings.host, settings.certificates) on connection within time.infinity?
+    end
+  end
+  pairs = [("user", settings.user), ("database", settings.database), ("client_encoding", "UTF8"), ("DateStyle", "ISO"), ("TimeZone", "UTC"), ("bytea_output", "hex")] + settings.options
+  body = <<196608: U32>> + bytes.join(lists.map(pairs, pair -> do
+    key, value = pair
+    ended(key) + ended(value)
+  end)) + b"\0"
+  call Write(<<bytes.length(body) + 4: U32, body: Bytes>>) on connection?
+  enter(connection, settings, b"", Waits)
+end
+
+# What the server has to prove, if the password goes by SCRAM.
+type Proof = Waits | Asked(nonce: String) | Expects(signature: Bytes) | Proven
+
+fn next_note(connection: Address[OpenConnection], have: Bytes) Result[(Note, Bytes), String] do
+  match have do
+    <<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>> -> Ok((Note(kind: text(kind), body:), rest))
+    _ -> next_note(connection, have + next_piece(connection, Some(PATIENCE))?)
+  end
+end
+
+fn enter(connection: Address[OpenConnection], settings: Settings, have: Bytes, proof: Proof) Result[Void, String] do
+  note, rest = next_note(connection, have)?
+  match note.kind do
+    "E" -> Err(problem(note.body))
+    "Z" -> Ok()
+    "R" -> do
+      reply_bytes, proof = prove(note.body, settings, proof)?
+      if reply_bytes != b"" do
+        call Write(message("p", reply_bytes)) on connection?
+      end
+      enter(connection, settings, rest, proof)
+    end
+    _ -> enter(connection, settings, rest, proof)
+  end
+end
+
+fn prove(asked: Bytes, settings: Settings, proof: Proof) Result[(Bytes, Proof), String] do
+  match asked do
+    <<0: U32 | _>> -> match proof do
+      Asked(_) -> Err("the server did not prove that it knows the password")
+      Expects(_) -> Err("the server did not prove that it knows the password")
+      _ -> Ok((b"", proof))
+    end
+    <<3: U32 | _>> -> if settings.is_secure do
+      Ok((ended(settings.password), proof))
+    else
+      Err("the server wants the password in the open. With `?sslmode=require` nobody else can read it")
+    end
+    <<5: U32 | _>> -> Err("the server wants the password by MD5, which is not safe any more. `password_encryption = scram-sha-256` and setting the password anew change that")
+    <<10: U32 | kinds>> -> begin_scram(kinds)
+    <<11: U32 | first>> -> answer_scram(text(first), settings, proof)
+    <<12: U32 | last>> -> match proof do
+      Expects(signature) when is_signed(text(last), signature) -> Ok((b"", Proven))
+      _ -> Err("the server did not prove that it knows the password")
+    end
+    _ -> Err("the server wants a kind of login that is not known here")
+  end
+end
+
+# ---- SCRAM-SHA-256, as in RFC 5802 and RFC 7677. Each side proves that it knows the password, and
+# nobody who listens learns it.
+
+fn begin_scram(kinds: Bytes) Result[(Bytes, Proof), String] do
+  if not lists.contains(strings.split(text(kinds), "\0"), "SCRAM-SHA-256") do
+    return Err("the server wants a kind of login that is not known here")
+  end
+  nonce = bytes.to_base64(random.bytes(18))
+  first = strings.bytes("n,,n=,r=" + nonce)
+  Ok((ended("SCRAM-SHA-256") + <<bytes.length(first): U32, first: Bytes>>, Asked(nonce)))
+end
+
+fn answer_scram(first: String, settings: Settings, proof: Proof) Result[(Bytes, Proof), String] do
+  parts = regex.find(first, "^r=([!-+\\--~]+),s=([A-Za-z0-9+/=]+),i=([0-9]{1,7})(?:,|$)")
+  match (proof, parts) do
+    (Asked(nonce), Some(Match(groups: [Some(both), Some(salt), Some(rounds)], ..))) when strings.starts_with(both, nonce) and both != nonce -> do
+      salt = bytes.from_base64(salt)?
+      rounds = options.unwrap_or(strings.parse_int(rounds), 0)
+      if rounds < 1 do
+        return Err("the server wants a login without any rounds")
+      end
+      salted = crypto.derive_key(settings.password, salt, rounds)
+      last = "c=biws,r=" + both
+      all = strings.bytes("n=,r=#{nonce},#{first},#{last}")
+      key = crypto.hmac(salted, b"Client Key")
+      signature = crypto.hmac(crypto.sha256(key), all)
+      expected = crypto.hmac(crypto.hmac(salted, b"Server Key"), all)
+      Ok((strings.bytes("#{last},p=#{bytes.to_base64(differing(key, signature))}"), Expects(expected)))
+    end
+    _ -> Err("the server says something strange while it checks the password")
+  end
+end
+
+fn is_signed(last: String, signature: Bytes) Bool, do: crypto.is_same(strings.bytes(last), strings.bytes("v=" + bytes.to_base64(signature)))
+
+# The bits that are different in two of the same length.
+fn differing(a: Bytes, b: Bytes) Bytes
+fn differing(<<a: U8 | more>>, <<b: U8 | rest>>), do: <<xor(math.to_int(a), math.to_int(b)): U8>> + differing(more, rest)
+fn differing(_, _), do: b""
+
+fn xor(a: Int, b: Int) Int
+fn xor(0, b), do: b
+fn xor(a, b), do: 2 * xor(a / 2, b / 2) + if a % 2 == b % 2 do 0 else 1 end
