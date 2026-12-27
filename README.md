@@ -7,7 +7,7 @@ experimental, like swarm itself.
 swarm add git@github.com:bllyanos/swarm-pg.git
 ```
 
-It is imported as `pg`, and needs swarm 0.3.
+It is imported as `pg`, and needs swarm 0.4.
 
 ```swarm
 import io
@@ -162,7 +162,6 @@ Every node writes the address at which Postgres sees it into the table `cluster_
 was silent for 30 is taken off. If the database is gone for a while, the nodes stay together: they only cannot
 find new ones. `pg.nodes(db, 7001)` is for another port.
 
-- This needs swarm 0.4, and the rest of this package works with 0.3.
 - It does not work through PgBouncer, as Postgres then only sees that.
 
 ## Mistakes
