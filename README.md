@@ -1,13 +1,19 @@
 # swarm-pg
 
-A client for PostgreSQL, written in [swarm](https://github.com/bllyanos/swarmlang) alone. It is
-experimental, like swarm itself.
+A PostgreSQL client for [swarm](https://github.com/bllyanos/swarmlang), written entirely in swarm. It has a connection
+pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
+
+**Status: experimental**, like swarm itself. The API can change with every version. It needs swarm 0.4.
+
+## Installation
 
 ```sh
-swarm add git@github.com:bllyanos/swarm-pg.git
+swarm add github.com/bllyanos/swarm-pg
 ```
 
-It is imported as `pg`, and needs swarm 0.4.
+The module is imported as `pg`.
+
+## Usage
 
 ```swarm
 import io
@@ -36,41 +42,42 @@ fn main() do
 end
 ```
 
-[sworm](https://github.com/bllyanos/sworm) makes tables of structs with it, and asks for their rows.
+[sworm](https://github.com/bllyanos/sworm) is an ORM that works with this client.
 
 ## Statements
 
 | | |
 | --- | --- |
-| `call Run(sql)` | how many rows it changed. Can be several statements with `;`, which count together |
-| `call Run(sql, values)` | the same for one statement, with values for its places |
-| `call Query(sql, values)` | all rows |
-| `call First(sql, values)` | the first row, if there is any |
+| `call Run(sql)` | returns the number of affected rows. Several statements, separated by `;`, are atomic |
+| `call Run(sql, values)` | the same for a single statement with parameters |
+| `call Query(sql, values)` | returns all rows |
+| `call First(sql, values)` | returns the first row, or `None` |
 
-- **Values never stand in the text of a statement**, so nobody can break out of them. A tuple or a list
-  fills `$1`, `$2` and so on, and one value fills `$1`. A struct or a map fills `:name`.
-- **A list is several values.** One value that is a list stands in another one:
+- **Values are bound as parameters**, and are never part of the SQL string. This prevents SQL injection. A tuple or a
+  list fills `$1`, `$2` and so on, and a single value fills `$1`. A struct or a map fills named placeholders like
+  `:name`.
+- **A list is several parameters.** To pass an array as one parameter, wrap it in another list:
   `call Query("... where id = any($1)", [[1, 2, 3]])`.
-- **A row** becomes a struct or a map by the names of its columns, a tuple by their order, or a single
-  value. `@pg.Name("created_at")` before a field gives it another name in tables.
-- **Structs in a tuple** for a join: `select u.id as "0.id", p.id as "1?.id", p.title as "1?.title" from ...`
-  is a `(User, Option[Post])`. The number says to which part of the tuple a column belongs, and with a `?`
-  the part is `None` if all of its columns are NULL. For fields with a `@json.Name`, that is the name here.
-- A statement with values is prepared once for each connection, and only sent again after that.
-- **`call` gives up after 5 seconds**, as always in swarm, and the server goes on. `within 60_000` waits
-  longer, and `?statement_timeout=5000` in the address stops the server too.
+- **Rows are decoded into types.** A struct or a map takes the columns by name, a tuple by their order, and with a
+  single column a row is that value. `@pg.Name("created_at")` before a field sets its column name.
+- **Structs in a tuple** are for joins: `select u.id as "0.id", p.id as "1?.id", p.title as "1?.title" from ...`
+  is a `(User, Option[Post])`. The number is the index in the tuple. With a `?`, that element is `None` if all of its
+  columns are NULL. Fields with a `@json.Name` use that name here.
+- **Prepared statements:** a statement with values is prepared once for each connection, and reused after that.
+- **The timeout of a `call` is 5 seconds**, as always in swarm, but the statement continues on the server.
+  `within 60_000` waits longer, and `?statement_timeout=5000` in the connection URL also cancels it on the server.
 
-| Postgres | swarm |
+| PostgreSQL | swarm |
 | --- | --- |
 | `int2`, `int4`, `int8` | `Int` |
 | `float4`, `float8` | `Float` |
-| `numeric` | `Decimal`, with all of its digits |
+| `numeric` | `Decimal`, with full precision |
 | `bool` | `Bool` |
-| `timestamptz`, `timestamp` | `Int`, a moment as in `time.now()`. `created::text` gives a text |
-| `json`, `jsonb` | any type that fits, or `Json` |
+| `timestamptz`, `timestamp` | `Int`, a timestamp like `time.now()`. `created::text` returns a string |
+| `json`, `jsonb` | any type that matches, or `Json` |
 | `bytea` | `Bytes` |
-| lists, like `int[]` | `List` |
-| all others, like `text`, `uuid`, `date` and enums | `String`, or a type whose shapes have no fields |
+| arrays, like `int[]` | `List` |
+| all others, like `text`, `uuid`, `date` and enums | `String`, or a sum type whose variants have no fields |
 | NULL | `None` |
 
 ## Transactions
@@ -82,14 +89,14 @@ moved = pg.transaction(db, tx -> do
 end)
 ```
 
-- All of it counts if the function gives an `Ok`. An `Err` or a crash takes everything back, and so does
-  a statement that failed, even if nobody looked at its `Err`.
-- **Only what goes to `tx` belongs to it.** With `db` it goes over another connection.
-- `pg.transaction(tx, ...)` in there can fail on its own.
+- The transaction is committed if the function returns an `Ok`. It is rolled back after an `Err`, a crash, or a failed
+  statement, even if its `Err` was ignored.
+- **Only statements that are sent to `tx` belong to it.** Those sent to `db` use another connection.
+- `pg.transaction(tx, ...)` is a nested transaction (a savepoint), which can be rolled back on its own.
 
-## Channels
+## LISTEN and NOTIFY
 
-`pg.listen` tells an actor what is said on some channels, and `pg.notify` says something there:
+`pg.listen` subscribes an actor to channels, and `pg.notify` sends a notification:
 
 ```swarm
 server Orders do
@@ -101,16 +108,16 @@ pg.listen(db, ["orders"], spawn Orders())?
 pg.notify(db, "orders", "17")?
 ```
 
-- **In a transaction**, `pg.notify(tx, ...)` is heard when that counts, and never if it does not.
-- **It has a connection of its own**, beside those of the pool. If that breaks, it makes a new one, tries again
-  as long as it takes, and then sends `Missed`: nobody keeps what was said in between. So what counts
-  stands in a table, and a message only says that it is worth a look.
-- **An actor that is slow** only makes its own listener wait. Postgres then keeps the messages, 8 GB of
-  them if nothing else is set.
-- A text has up to 8,000 bytes, and the name of a channel up to 63. It is taken as it is, with capitals and all.
-- It ends with the actor or with the pool, or with `cast Close on` what `pg.listen` gives.
+- **In a transaction**, `pg.notify(tx, ...)` is delivered on commit, and never after a rollback.
+- **It uses a dedicated connection**, in addition to those of the pool. If that is lost, it reconnects, retries until
+  it succeeds, and then sends `Missed`, as PostgreSQL does not keep notifications for disconnected clients. So store
+  important data in a table, and use a notification only as a signal to query it.
+- **A slow actor** only blocks its own listener. PostgreSQL queues the notifications in the meantime, up to 8 GB by
+  default.
+- A payload is limited to 8,000 bytes, and the name of a channel to 63 bytes. Names are case-sensitive.
+- The subscription ends with the actor or the pool, or with `cast Close on` the address that `pg.listen` returns.
 
-## Much data
+## Bulk data
 
 ```swarm
 count = pg.copy_in(db, "copy numbers (id, name) from stdin", out -> do
@@ -124,20 +131,20 @@ size = pg.fold_copy(db, "copy numbers to stdout (format csv)", 0, (size, piece) 
 sum = pg.fold_rows(db, User, "select * from users where age > $1", 18, 0, (sum, user) -> Ok(sum + user.id))?
 ```
 
-- **None of it is in the memory as a whole.** Whoever is faster waits for the other side.
-- **`copy_in`** counts as a whole or not at all: an `Err` or a crash takes it back. If the server
-  wants no more, as after a row that does not fit, the function is stopped.
-- **`pg.line`** writes a row as `copy` wants it, so no text can break out of its place. Everything else that
-  Postgres takes, like `(format csv)`, goes as it is.
-- **`fold_copy`** gives whole rows, one or several in a piece.
-- **`fold_rows`** gives rows as values of a type, and gets them in pieces of about 256 KB. In a transaction the
-  function can send other statements to `tx` in between. With a pool it is a transaction of its own.
-- A single row still has to fit in the memory.
-- With `tx` they belong to that transaction. During a `copy`, every other statement for `tx` is an `Err`.
+- **The data is streamed** and never in memory as a whole. The faster side waits for the slower one (backpressure).
+- **`copy_in`** is atomic: an `Err` or a crash rolls it back. If the server reports an error, for example for an
+  invalid row, the function is stopped.
+- **`pg.line`** encodes a row in the text format of `copy`, and escapes special characters. All other formats of
+  PostgreSQL, like `(format csv)`, can be sent as they are.
+- **`fold_copy`** passes complete rows to the function, one or several in a chunk.
+- **`fold_rows`** decodes rows into a type, and fetches them in batches of about 256 KB. In a transaction, the function
+  can send other statements to `tx` in between. With a pool, it runs in a transaction of its own.
+- A single row still has to fit in memory.
+- With `tx`, they are part of that transaction. During a `copy`, every other statement for `tx` returns an `Err`.
 
-## Jobs
+## Background jobs
 
-The module `jobs` of swarm works with a pool as it does with SQLite, and then several machines share the
+The module `jobs` of the standard library works with a pool as it does with SQLite. Several machines can then share the
 work:
 
 ```swarm
@@ -146,27 +153,27 @@ pg.transaction(db, tx -> jobs.add(jobs.within(emails, tx), Email(to: "ada@exampl
 spawn App(jobs.work(emails, send))      # a supervisor with a jobs.Worker, on every machine
 ```
 
-Each job goes to one worker. If its machine is gone, another one does it half a minute later. The
-clock of the database counts, and not those of the machines.
+Each job is taken by one worker. If its machine fails, another worker retries the job after half a minute. All times are
+those of the database server, so the clocks of the machines do not matter.
 
-## Nodes of a cluster
+## Cluster discovery
 
-Programs that [work as one](https://github.com/bllyanos/swarmlang/blob/main/docs/guide/cluster.md) have to find each
-other. If they share a database anyway, nothing else is needed for that:
+The nodes of a [cluster](https://github.com/bllyanos/swarmlang/blob/main/docs/guide/cluster.md) have to discover each
+other. If they share a database, that needs no other service:
 
 ```swarm
 cluster.join(cluster.Settings(find: pg.nodes(db), secret: options.unwrap(system.env("CLUSTER_SECRET"))))
 ```
 
-Every node writes the address at which Postgres sees it into the table `cluster_nodes`, every 5 seconds, and one that
-was silent for 30 is taken off. If the database is gone for a while, the nodes stay together: they only cannot
-find new ones. `pg.nodes(db, 7001)` is for another port.
+Every 5 seconds, each node writes its address, as PostgreSQL sees it, into the table `cluster_nodes`. A node without a
+heartbeat for 30 seconds is removed. If the database is unavailable, the nodes stay connected, but cannot discover new
+ones. The default port is 7000, and `pg.nodes(db, 7001)` sets another one.
 
-- It does not work through PgBouncer, as Postgres then only sees that.
+This does not work through PgBouncer, as PostgreSQL then only sees the address of the proxy.
 
-## Mistakes
+## Error handling
 
-An `Err` is a text with the code of Postgres at its end, and `pg.code` finds that:
+An `Err` is a string that ends with the SQLSTATE error code of PostgreSQL. `pg.code` extracts it:
 
 ```swarm
 match call Run("insert into users (name) values ($1)", name) on db do
@@ -175,28 +182,41 @@ match call Run("insert into users (name) values ($1)", name) on db do
 end
 ```
 
-If a connection breaks, the next statement makes a new one. The one that was on its way is an `Err`, as
-nobody knows whether it was done. It is never sent twice.
+If a connection is lost, the next statement opens a new one. A statement that was in progress returns an `Err`, as it is
+unknown whether it was executed. It is never retried automatically.
 
-## The address
+## Connection URL
 
-`postgres://name:password@host:5432/database`, and behind a `?` with `&` between them:
+`postgres://name:password@host:5432/database`, with these parameters after a `?`, separated by `&`:
 
-- `sslmode=require`: everything goes over TLS. **The server always has to prove who it is**, as with
-  `verify-full` elsewhere. `sslrootcert=ca.pem` names the certificates to trust, if they are not those of
-  the system. Without `sslmode`, nothing is encrypted.
-- `pool=20`: at most so many connections. It is 10 if nothing is said, and they are made when needed.
-  When all of them are busy, statements wait in a row, and each gets the first one that is free.
-- Whatever Postgres knows, like `statement_timeout=5000`, `search_path=shop` or `application_name=shop`.
+- `sslmode=require`: encrypts the connection with TLS. **The certificate of the server is always verified**, like
+  `verify-full` in other clients. `sslrootcert=ca.pem` is a file with trusted root certificates, instead of those of
+  the system. Without `sslmode`, the connection is not encrypted.
+- `pool=20`: the maximum number of connections, 10 by default. They are opened on demand. If all of them are in use,
+  statements wait in a FIFO queue for the next free one.
+- All run-time parameters of PostgreSQL, like `statement_timeout=5000`, `search_path=shop` or `application_name=shop`.
 
-The password goes by SCRAM. MD5 is refused, and a password in the open only goes over TLS.
+Passwords are authenticated with SCRAM-SHA-256. MD5 is refused, and a cleartext password is only sent over TLS.
 
-## What it cannot do yet
+## Limitations
 
-- Stopping a statement on the server when nobody waits for it any more, other than with
-  `statement_timeout`.
+- A statement is not cancelled on the server when its caller has timed out, except with `statement_timeout`.
 
 ## Tests
 
-`./test.sh` starts a Postgres in Docker, runs the tests, and takes it away again. `./test.sh postgres:18`
-takes another version.
+```sh
+./test.sh                # starts PostgreSQL in Docker, runs the tests, and removes the container
+./test.sh postgres:18    # uses another image
+```
+
+## License
+
+Licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT license](LICENSE-MIT)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you,
+as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

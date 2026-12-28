@@ -1,4 +1,4 @@
-# Values on their way to the server and back. Both go as the texts that Postgres writes.
+# Encodes parameters and decodes results. Both use the text format of PostgreSQL.
 
 import bytes
 import json
@@ -10,7 +10,7 @@ import results
 import strings
 import time
 
-## What a type of Postgres is for us. Every other one is a text.
+## How values of a PostgreSQL type are converted. `Plain` are strings, and the default.
 pub type Kind =
   | Plain
   | Digits
@@ -20,8 +20,8 @@ pub type Kind =
   | Moment
   | Many(of: Kind)
 
-## A value for a place. A Json holds every number with a decimal point as a Float, so `exact` has
-## the text of those too.
+## The value of a parameter. In Json, every number with a decimal point is a Float, so `exact` keeps its
+## original text.
 pub struct Value do
   data: Json
   exact: String = ""
@@ -29,10 +29,10 @@ end
 
 DIGITS = [20, 21, 23, 26, 700, 701, 1700]
 
-# The type of a list, and that of what is in it.
+# The OID of each array type, and that of its elements.
 LISTS = maps.from([(1000, 16), (1001, 17), (1005, 21), (1007, 23), (1016, 20), (1028, 26), (1021, 700), (1022, 701), (1231, 1700), (199, 114), (3807, 3802), (1115, 1114), (1185, 1184), (1002, 25), (1009, 25), (1014, 25), (1015, 25), (1182, 25), (1183, 25), (1187, 25), (2951, 25), (1041, 25)])
 
-## The kind of a type, by the number that Postgres gives it.
+## Returns the kind of a type by its OID in PostgreSQL.
 pub fn kind(oid: Int) Kind
 pub fn kind(16), do: Truth
 pub fn kind(17), do: Raw
@@ -50,9 +50,9 @@ pub fn kind(oid) do
   end
 end
 
-# ---- to the server
+# ---- encoding
 
-## All values for the places `$1`, `$2` and so on.
+## The values for `$1`, `$2` and so on.
 pub fn in_order[A](values: A) List[Value] do
   match json.from(values) do
     Array(items) -> exact_ones(items, values)
@@ -60,7 +60,7 @@ pub fn in_order[A](values: A) List[Value] do
   end
 end
 
-## The values by name, if these are a struct or a map.
+## The values by name, if `values` is a struct or a map.
 pub fn by_name[A](values: A) Option[Map[String, Value]] do
   match json.from(values) do
     Object(fields) -> do
@@ -87,7 +87,7 @@ fn has_number(Array(items)), do: lists.any(items, has_number)
 fn has_number(Object(fields)), do: lists.any(maps.values(fields), has_number)
 fn has_number(_), do: false
 
-# The texts of what stands directly in a list or an object of JSON.
+# The source text of each direct element of a JSON array or object.
 fn parts(text: String) List[String] do
   tokens = regex.find_all(text, "\"(?:[^\"\\\\]|\\\\.)*\"|[\\[\\]{},:]|[^\\[\\]{},:\"]+") |> lists.map(m -> m.text)
   done, last, _ = lists.reduce(tokens, ([], [], 0), (so_far, token) -> do
@@ -107,20 +107,20 @@ fn parts(text: String) List[String] do
   done + [lists.join(last, "")]
 end
 
-## A value as the server reads it. NULL is `None`.
+## Encodes a value in the text format. NULL is `None`.
 pub fn written(kind: Kind, value: Value) Result[Option[String], String]
 pub fn written(_, Value(data: Null, ..)), do: Ok(None)
 pub fn written(Tree, Value(data: Number(_), exact:)), do: Ok(Some(exact))
 pub fn written(Tree, Value(data:, exact:)), do: Ok(Some(if has_number(data) do exact else json.write(data) end))
 pub fn written(Raw, Value(data: Text(s), ..)) do
-  # Bytes are a text in base64 as Json.
+  # In Json, Bytes are a base64 string.
   data = bytes.from_base64(s) |> results.map_err(_ -> "this place takes Bytes, and this is something else")?
   Ok(Some("\\x" + bytes.to_hex(data)))
 end
 
 pub fn written(Moment, Value(data: Whole(n), ..)), do: Ok(Some(time.to_iso(n)))
 pub fn written(kind, Value(data: Array(items), exact:)) do
-  # Numbers look the same in a list of JSON and in one of Postgres.
+  # Numbers have the same notation in JSON arrays and in PostgreSQL arrays.
   if has_number(Array(items)) and not strings.contains(exact, "\"") do
     return Ok(Some(strings.replace(exact, "[", "{") |> strings.replace("]", "}")))
   end
@@ -147,9 +147,9 @@ fn member(kind: Kind, data: Json) Result[String, String] do
   end
 end
 
-# ---- from the server
+# ---- decoding
 
-## A text of the server as JSON.
+## Converts a value in the text format to JSON.
 pub fn as_json(kind: Kind, text: String) String
 pub fn as_json(Plain, text), do: json.write(text)
 pub fn as_json(Digits, text), do: if regex.matches(text, "-?(?:NaN|Infinity)") do json.write(text) else text end
@@ -183,7 +183,7 @@ pub fn as_json(Many(of), text) do
   end)
 end
 
-## A row with nothing but the places of `items`, as a list or with names.
+## Returns a row as JSON: an array of `items`, or an object with `labels` as its keys.
 pub fn row(labels: Option[List[String]], items: List[String]) String
 pub fn row(None, items), do: "[" + lists.join(items, ",") + "]"
 pub fn row(Some(labels), items) do

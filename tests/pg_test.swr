@@ -1,4 +1,4 @@
-# These need a Postgres that nobody else uses, as they make and drop tables: `./test.sh` starts one.
+# These tests create and drop tables, so they need a PostgreSQL of their own: `./test.sh` starts one.
 
 import assert
 import bytes
@@ -13,7 +13,7 @@ import system
 import tasks
 import time
 
-# Never any other database by accident.
+# Has no default, so the tests never use another database by accident.
 fn place() String do
   match system.env("PG_PLACE") do
     Some(place) -> place
@@ -69,7 +69,7 @@ test "rows are structs, tuples, maps and values" do
   assert.equal(number(db, "select count(*) from users"), 1)
 end
 
-# What goes in comes back the same.
+# Round trip: a value is decoded as it was encoded.
 fn same[A](db: Address[Pool], kind: String, value: A) do
   back: Result[Option[A], String] = call First("select $1::#{kind}", [value]) on db
   assert.equal(back, Ok(Some(value)))
@@ -122,12 +122,12 @@ test "values keep what they are" do
   assert.equal(inside, Ok(Some(({"a": [1, 2], "b": []}, User(id: 1, name: "x", age: None)))))
   size: Result[Option[Int], String] = call First("select length($1::bytea)", data) on db
   assert.equal(size, Ok(Some(3)))
-  # As the server sees it, and not only the same both ways.
+  # Checks the representation on the server, and not only the round trip.
   texts: Result[Option[(String, String, String)], String] = call First("select ($1::timestamptz)::text, ($2::int[])::text, ($3::jsonb)::text", (0, [1, 2], {"a": 1.5})) on db
   assert.equal(texts, Ok(Some(("1970-01-01 00:00:00+00", "{1,2}", "{\"a\": 1.5}"))))
 end
 
-# All bytes there are, twice as often with each turn.
+# All byte values, doubled `turns` times.
 fn every_byte(turns: Int) Bytes
 fn every_byte(0), do: bytes.from_list(lists.map(0..255, n -> U8(n)))
 fn every_byte(turns), do: every_byte(turns - 1) + every_byte(turns - 1)
@@ -147,7 +147,7 @@ test "bytes are Bytes" do
   assert.equal(back, Ok([photo]))
   hex: Result[Option[String], String] = call First("select encode(data, 'hex') from photos") on db
   assert.equal(hex, Ok(Some("89504e470d0a00")))
-  # A number beside them does not change them.
+  # A number among the parameters does not affect them.
   both: Result[Option[(Float, Bytes)], String] = call First("select $1::float8, $2::bytea", (1.5, photo.data)) on db
   assert.equal(both, Ok(Some((1.5, photo.data))))
 end
@@ -178,7 +178,7 @@ test "structs in a tuple, as the names of the columns say" do
     (User(id: 1, name: "ada", age: Some(36)), Some(NewUser(name: "bob")), 7),
     (User(id: 2, name: "bob", age: None), None, 7),
   ]))
-  # Other names mean nothing, so the order counts.
+  # Other aliases have no meaning, so the order of the columns counts.
   plain: Result[Option[(Int, Int)], String] = call First("select 1 as \"1.a\", 2 as \"0.b\"") on db
   assert.equal(plain, Ok(Some((1, 2))))
 end
@@ -304,7 +304,7 @@ test "whoever waits gets the first connection that is free" do
   start = time.ticks()
   short = tasks.map(1..40, n -> number(db, "select #{n}")) |> results.unwrap
   assert.equal(short, lists.map(1..40, n -> n))
-  # None of them stood behind the slow one.
+  # None of them was blocked by the slow statement.
   assert.is_true(time.ticks() - start < 400)
   assert.is_true(tasks.await(slow) |> results.is_ok)
 end
@@ -316,7 +316,7 @@ test "a connection that is gone comes back" do
   run(other, "select pg_terminate_backend(#{pid})")
   time.sleep(50)
   assert.equal(number(db, "select 1"), 1)
-  # In the middle of something nobody knows how far it was.
+  # If the connection breaks during a statement, its outcome is unknown.
   itself = call Run("select pg_terminate_backend(pg_backend_pid())") on db |> results.unwrap_err
   assert.is_true(strings.contains(itself, "(57P01)") or strings.contains(itself, "the connection broke"))
   broken = pg.transaction(db, tx -> do
@@ -382,7 +382,7 @@ test "TLS, and who is trusted" do
   assert.is_true(not is_secret(open()))
   stranger = pg.connect("postgres://postgres:x@#{place()}?sslmode=require") |> results.unwrap_err
   assert.is_true(strings.contains(stranger, "unknownissuer"))
-  # The certificate is for `localhost`.
+  # The certificate is only valid for `localhost`.
   other = strings.replace(place(), "localhost", "127.0.0.1")
   wrong = pg.connect("postgres://postgres:x@#{other}?sslmode=require&sslrootcert=#{ca}") |> results.unwrap_err
   assert.is_true(strings.contains(wrong, "not valid for name"))
@@ -409,7 +409,7 @@ test "a pool closes" do
   both = tasks.map([1, 2], _ -> call Run("select pg_sleep(0.05)") on db)
   assert.is_true(results.is_ok(both))
   assert.equal(number(other, "select count(*) from pg_stat_activity where application_name = 'closes'"), 2)
-  # What was sent before still counts, also if it had to wait.
+  # Statements that were sent before `Close` are still executed, even if they had to wait.
   before = lists.map(1..6, n -> tasks.async(() -> call Run("select pg_sleep(0.02), #{n}") on db))
   time.sleep(10)
   cast Close on db
@@ -428,7 +428,7 @@ server Ears do
   on Heard() List[String], do: heard
 end
 
-# Waits until so many messages are there, for up to 20 seconds.
+# Waits up to 20 seconds until `count` messages have arrived.
 fn heard(ears: Address[Ears], count: Int) List[String], do: heard(ears, count, 1000)
 
 fn heard(ears: Address[Ears], count: Int, tries: Int) List[String] do
@@ -465,7 +465,7 @@ test "whoever listens hears what is said" do
   assert.equal(pg.notify(db, odd, "it's\n\"me\""), Ok())
   assert.equal(heard(ears, 2), ["orders:17", odd + ":it's\n\"me\""])
 
-  # In a transaction it goes along with everything else.
+  # In a transaction, a notification is only delivered on commit.
   _ = pg.transaction(db, tx -> do
     pg.notify(tx, "orders", "never")?
     failed: Result[Int, String] = Err("no")
@@ -475,7 +475,7 @@ test "whoever listens hears what is said" do
   assert.equal(done, Ok())
   assert.equal(heard(ears, 3) |> lists.drop(2), ["orders:18"])
 
-  # Many at once, for somebody who is slower than they come.
+  # Many notifications at once, for a slow receiver.
   run(db, "select pg_notify('orders', n::text || repeat('x', 1000)) from generate_series(1, 2000) n")
   assert.equal(heard(ears, 2003) |> lists.length, 2003)
 end
@@ -515,7 +515,7 @@ test "a listener ends with whoever it tells, and with the pool" do
   assert.is_true(until(() -> listeners(other, "ends") == 0))
 end
 
-# ---- much data
+# ---- bulk data
 
 fn numbers(db: Address[Pool]), do: run(db, "drop table if exists numbers; create table numbers (id int primary key, name text)")
 
@@ -548,7 +548,7 @@ test "copy_in sends many rows, and all of them count or none" do
     panic("oh no")
   end)
   assert.equal(crashes, Err("a task crashed: oh no"))
-  # One that would never end is stopped, as the server wants no more.
+  # A producer that never ends is stopped when the server reports an error.
   twice = pg.copy_in(db, INTO, out -> send_all(out, 1, 1_000_000_000)) |> results.unwrap_err
   assert.equal(pg.code(twice), Some("23505"))
   wrong = pg.copy_in(db, INTO, out -> do
@@ -583,7 +583,7 @@ test "fold_copy goes through what comes" do
   sql = "copy (select n, repeat('x', 100) from generate_series(1, 50000) n) to stdout"
   size = pg.fold_copy(db, sql, 0, (size, piece) -> Ok(size + bytes.length(piece)))
   assert.equal(size, Ok(50_000 * 102 + 238_894))
-  # Whoever has enough leaves nothing behind.
+  # Stopping early leaves the connection usable.
   early = pg.fold_copy(db, sql, 0, (_, _) -> Err("enough"))
   assert.equal(early, Err("enough"))
   crashed = pg.fold_copy(db, sql, 0, (_, _) -> panic("oh no"))
@@ -627,7 +627,7 @@ end
 
 test "fold_rows goes through very many rows" do
   db = open("pool=1")
-  # More than the memory that one actor may have, if all of them came at once.
+  # More than the memory limit of an actor, if all rows were loaded at once.
   sum = pg.fold_rows(db, Row, "select n as id, repeat('x', $1) as name from generate_series(1, 200000) n", 1000, 0, (sum, row) -> Ok(sum + row.id))
   assert.equal(sum, Ok(20_000_100_000))
   none = pg.fold_rows(db, Int, "select 1 where false", 0, (n, _) -> Ok(n + 1))
@@ -650,7 +650,7 @@ test "fold_rows leaves room for other statements" do
       if row.id % 100 != 0 do
         return Ok(count)
       end
-      # Another one in the middle of it.
+      # A nested `fold_rows`.
       inner = pg.fold_rows(tx, Int, "select id from numbers limit 50", 0, (n, _) -> Ok(n + 1))?
       changed = call Run("update numbers set name = 'seen' where id = $1", row.id) on tx?
       Ok(count + inner + changed)
@@ -667,7 +667,7 @@ test "nodes find each other in a table" do
   run(db, "drop table if exists cluster_nodes")
   first = pg.nodes(db)
   second = pg.nodes(db, 7001)
-  # Both at once, when there is no table yet.
+  # Both run concurrently, while the table does not exist yet.
   both = lists.map([first, second], find -> tasks.async(find))
   for one in both do
     assert.is_true(results.is_ok(tasks.await(one, 5_000)))
