@@ -1,7 +1,0 @@
-[package]
-name = "pg"
-version = "0.5.0"
-swarm = "0.4"
-description = "A client for PostgreSQL, written in swarm"
-license = "MIT OR Apache-2.0"
-repository = "github.com/bllyanos/swarm-pg"

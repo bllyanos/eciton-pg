@@ -4,18 +4,18 @@
 #   ./test.sh                 the default version
 #   ./test.sh postgres:18     another image
 #
-# Environment variables: SWARM is the swarm executable, and CPUS the cores to use, like `11` or `0-3`.
+# Environment variables: AMERTA is the Amerta executable, and CPUS the cores to use, like `11` or `0-3`.
 set -e
 cd "$(dirname "$0")"
 image=${1:-postgres:17-alpine}
 work=$(mktemp -d)
-name=swarm-pg-$$
+name=amerta-pg-$$
 trap 'docker rm -f -v "$name" >/dev/null 2>&1; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM
 
 # A certificate authority, and a server certificate for `localhost` signed by it.
 key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
-openssl req -x509 $key -days 2 -subj "/CN=swarm-pg" -addext basicConstraints=critical,CA:TRUE -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
+openssl req -x509 $key -days 2 -subj "/CN=amerta-pg" -addext basicConstraints=critical,CA:TRUE -keyout "$work/ca.key" -out "$work/ca.pem" 2>/dev/null
 openssl req $key -subj "/CN=localhost" -keyout "$work/server.key" -out "$work/server.csr" 2>/dev/null
 printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > "$work/server.ext"
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -days 2 -extfile "$work/server.ext" -out "$work/server.pem" 2>/dev/null
@@ -42,4 +42,4 @@ until docker exec "$name" pg_isready -q -h 127.0.0.1 -U postgres; do
 done
 
 export PG_PLACE="localhost:$port/postgres" PG_CA="$work/ca.pem"
-${CPUS:+nice -n 19 taskset -c "$CPUS"} ${SWARM:-swarm} test
+${CPUS:+nice -n 19 taskset -c "$CPUS"} ${AMERTA:-amerta} test

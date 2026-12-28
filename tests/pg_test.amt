@@ -420,7 +420,7 @@ end
 
 # ---- channels
 
-server Ears do
+actor Ears do
   state heard: List[String] = []
 
   on Notified(channel: String, text: String), do: next with (heard: heard + [channel + ":" + text])

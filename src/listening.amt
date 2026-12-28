@@ -12,7 +12,7 @@ import tasks
 import tcp
 import time
 
-## The messages that `listen` sends. Every server that handles both can subscribe.
+## The messages that `listen` sends. Every actor that handles both can subscribe.
 pub protocol Listener do
   ## A notification on a channel. `text` is its payload, which can be empty.
   on Notified(channel: String, text: String)
@@ -32,8 +32,8 @@ PATIENCE = 10_000
 LONGEST = 30_000
 
 ## Forwards the notifications of some channels to an actor, until that actor or the pool ends.
-pub server Listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address) do
-  # The task owns the connection, so both end together with this server.
+pub actor Listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address) do
+  # The task owns the connection, so both end together with this actor.
   state work: Option[Task[Void]] = None
 
   on Begin() Result[Void, String] from caller do
