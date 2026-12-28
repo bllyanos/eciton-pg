@@ -1,4 +1,4 @@
-# PostgreSQL: queries whose rows are values of a type.
+# A PostgreSQL client whose queries decode rows into types.
 #
 # ```swarm
 # #| import pg
@@ -16,16 +16,18 @@
 # #| end
 # ```
 #
-# Values never stand in the text of a statement: they go to the server beside it, so nobody can
-# break out of them. A tuple or a list fills `$1`, `$2` and so on, one value fills `$1`, and a
-# struct or a map fills places with names, like `:name`.
+# Values are bound as parameters and are never part of the SQL string, which prevents SQL injection. A
+# tuple or a list fills `$1`, `$2` and so on, a single value fills `$1`, and a struct or a map fills
+# named placeholders like `:name`.
 #
-# A row becomes a struct by the names of its columns, a tuple by their order, and where there is one
-# column, that value. NULL is `None`. Columns called `0.id`, `0.name` and `1.id` are the fields of the
-# structs in a tuple, and with `1?.id` the second one is `None` if all of its columns are NULL.
+# Rows are decoded into types: a struct takes the columns by name, a tuple by their order, and with a
+# single column a row is that value. NULL is `None`. Columns with aliases like `0.id`, `0.name` and
+# `1.id` are the fields of structs in a tuple, and with `1?.id` the second struct is `None` if all of
+# its columns are NULL.
 #
-# `connect` gives a pool. Each statement takes a connection that is free, or waits in a row for the
-# next one. So what has to happen in order waits for its replies, or stands in a `transaction`.
+# `connect` returns a connection pool. Each statement uses a free connection, or waits in a FIFO queue
+# for the next one, so concurrent statements can be executed in any order. If the order matters, wait
+# for each reply or use a `transaction`.
 
 import actors
 import bytes
@@ -48,11 +50,10 @@ import strings
 import tasks
 import time
 
-## What a field is called in tables, if it has another name there: `@pg.Name("created_at")`
-## stands before it.
+## The column name of a field, if it differs from the field name: `@pg.Name("created_at")`.
 pub annotation Name(value: String)
 
-## What takes statements: a pool, and a transaction.
+## Executes statements: a pool or a transaction.
 pub protocol Database do
   on Run(sql: String) Result[Int, String]
   on Run[A](sql: String, values: A) Result[Int, String]
@@ -63,68 +64,68 @@ pub protocol Database do
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String]
 end
 
-## Where the data of `copy_in` goes, in pieces of any size. Whoever sends faster than the server reads
-## has to wait.
+## The destination of the data of `copy_in`, in chunks of any size. A sender that is faster than the
+## server has to wait (backpressure).
 pub protocol Copy do
   on Send(data: Bytes)
 end
 
 # ---- the pool
 
-## Some connections to one database, for every actor that has the address. `connect` makes one. It
-## can stand under a supervisor too, with the settings that `settings` gives.
+## A connection pool for one database, which any actor can use. `connect` starts one. It can also be the
+## child of a supervisor, with the settings that `settings` returns.
 pub server Pool(settings: Settings) do
   state free: List[Address[Wire]] = lists.map(1..settings.pool, _ -> spawn wire.Wire(settings))
-  # Those who come when none is free, the first one in front.
+  # Callers that wait for a free connection, in FIFO order.
   state waiting: List[Caller[Address[Wire]]] = []
-  # How many statements and transactions have begun, and not ended.
+  # The number of statements and transactions in progress.
   state open: Int = 0
   state is_closed: Bool = false
 
-  ## Runs statements that give no rows, one or several with `;` between them, and says how many
-  ## rows they changed. Several count all together or not at all.
+  ## Executes one or several statements, separated by `;`, and returns the number of affected rows.
+  ## Several statements are atomic.
   on Run(sql: String) Result[Int, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate count(ask(turn, plain(sql))) with (free: left, open: open + 1)
   end
 
-  ## Runs a statement with values for its places, and says how many rows it changed.
+  ## Executes a statement with bound `values`, and returns the number of affected rows.
   on Run[A](sql: String, values: A) Result[Int, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate count(ask(turn, filled(sql, values, 0))) with (free: left, open: open + 1)
   end
 
-  ## All rows of a query, each as an `A`. Statements with `returning` give rows too.
+  ## Returns all rows of a query, each decoded into an `A`. Statements with `returning` have rows too.
   on Query[A](sql: String) Result[List[A], String] do
     turn, left = next_turn(self, free, is_closed)
     delegate all(ask(turn, bare(sql, 0))) with (free: left, open: open + 1)
   end
 
-  ## All rows of a query with values for its places, each as an `A`.
+  ## Returns all rows of a query with bound `values`, each decoded into an `A`.
   on Query[A, B](sql: String, values: B) Result[List[A], String] do
     turn, left = next_turn(self, free, is_closed)
     delegate all(ask(turn, filled(sql, values, 0))) with (free: left, open: open + 1)
   end
 
-  ## The first row of a query, if there is any.
+  ## Returns the first row of a query, or `None`.
   on First[A](sql: String) Result[Option[A], String] do
     turn, left = next_turn(self, free, is_closed)
     delegate first(ask(turn, bare(sql, 1))) with (free: left, open: open + 1)
   end
 
-  ## The first row of a query with values for its places, if there is any.
+  ## Returns the first row of a query with bound `values`, or `None`.
   on First[A, B](sql: String, values: B) Result[Option[A], String] do
     turn, left = next_turn(self, free, is_closed)
     delegate first(ask(turn, filled(sql, values, 1))) with (free: left, open: open + 1)
   end
 
-  ## What `transaction` sends.
+  ## Used by `transaction`.
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate lend(turn, work) with (free: left, open: open + 1)
   end
 
-  # What `copy_in` and `fold_copy` send. In a task, so a crash in there only leaves an `Err`.
+  # Used by `copy_in` and `fold_copy`. It runs in a task, so a crash of `work` only results in an `Err`.
   on Lend[A](work: fn(Address[Wire]) Result[A, String]) Result[A, String] do
     turn, left = next_turn(self, free, is_closed)
     delegate with_connection(turn, line -> do
@@ -134,7 +135,7 @@ pub server Pool(settings: Settings) do
     end) with (free: left, open: open + 1)
   end
 
-  # What `listen` sends.
+  # Used by `listen`.
   on Listen(channels: List[String], to: Address[Listener]) Result[Address[Listening], String] do
     if is_closed do
       return Err("this pool is closed")
@@ -143,7 +144,8 @@ pub server Pool(settings: Settings) do
     delegate start_listening(settings, channels, to, me)
   end
 
-  # For a statement that found none free. Whoever gives one back passes it on to the first who waits.
+  # For a statement that got no free connection. A connection that is returned goes to the first waiting
+  # caller.
   on Take Address[Wire] from caller do
     match free do
       [connection | rest] -> reply connection with (free: rest)
@@ -164,13 +166,14 @@ pub server Pool(settings: Settings) do
       None -> next with (open: open - 1)
       Some(connection) -> match hand_over(connection, waiting) do
         Some(rest) -> next with (open: open - 1, waiting: rest)
-        # The one that was used last comes first, so a quiet program needs only one.
+        # The most recently used connection is reused first (LIFO), so a program with little load needs
+        # only one.
         None -> next with (open: open - 1, waiting: [], free: [connection] + free)
       end
     end
   end
 
-  ## Closes all connections, after everything that was sent before. What comes later gets an `Err`.
+  ## Closes all connections after the pending statements are done. Later statements return an `Err`.
   on Close() do
     if open == 0 do
       close(free)
@@ -192,7 +195,7 @@ fn close(connections: List[Address[Wire]]) do
   end
 end
 
-# What a statement starts with: a connection, if one was free.
+# How a statement starts: with a connection, if one was free.
 struct Turn do
   pool: Address[Pool]
   connection: Option[Address[Wire]]
@@ -203,7 +206,7 @@ fn next_turn(pool: Address[Pool], free: List[Address[Wire]], is_closed: Bool) (T
 fn next_turn(pool, [connection | rest], false), do: (Turn(pool:, connection: Some(connection), is_closed: false), rest)
 fn next_turn(pool, free, is_closed), do: (Turn(pool:, connection: None, is_closed:), free)
 
-# Does something with a connection, and gives it back.
+# Runs `work` with a connection, and returns the connection to the pool.
 fn with_connection[A](turn: Turn, work: fn(Address[Wire]) Result[A, String]) Result[A, String] do
   if turn.is_closed do
     cast Done(None) on turn.pool
@@ -247,12 +250,12 @@ end
 
 # ---- transactions
 
-## Runs a function whose changes count all together or not at all. They count if it gives an `Ok`.
-## If it gives an `Err` or crashes, nothing has happened, and this is an `Err`. What belongs to the
-## transaction is what is sent to the address that the function gets.
+## Runs a function in a transaction. It is committed if `work` returns an `Ok`. After an `Err` or a
+## crash it is rolled back, and the result is an `Err`. Only statements that are sent to the address
+## that `work` receives belong to the transaction.
 ##
-## The function runs in an actor of its own, as a task does. A transaction in another one can fail
-## on its own.
+## `work` runs in a separate actor, like a task. A nested transaction is a savepoint, and can be rolled
+## back on its own.
 pub fn transaction[A](db: Address[Database], work: fn(Address[Database]) Result[A, String]) Result[A, String] do
   call Within(work) on db within time.infinity
 end
@@ -260,7 +263,7 @@ end
 fn work_with[A](line: Address[Wire], depth: Int, work: fn(Address[Database]) Result[A, String]) Result[A, String] do
   tx = spawn Transaction(line, depth)
   done = tasks.async(() -> work(tx)) |> tasks.await(time.infinity)
-  # Everything that it sent there has to be done first.
+  # All messages that were sent to the transaction have to be handled first.
   _ = call IsDone on tx within time.infinity
   cast Leave on tx
   match done do
@@ -293,7 +296,7 @@ server Transaction(line: Address[Wire], depth: Int) do
     done
   end
 
-  # Every step of `copy_in`, `fold_copy` and `fold_rows`.
+  # Used by every step of `copy_in`, `fold_copy` and `fold_rows`.
   on Through[A](step: fn(Address[Wire]) A) A, do: step(line)
 
   on IsDone() Bool, do: true
@@ -304,9 +307,9 @@ fn inside(line: Address[Wire], job: Result[Job, String]) Result[Answer, String] 
   known(call Do(job? with (place: Inside)) on line within time.infinity)
 end
 
-# ---- much data
+# ---- bulk data
 
-# Where the steps of something longer go: to a connection that is ours for now, or through a transaction.
+# The connection of an operation with several steps: borrowed from the pool, or that of a transaction.
 type Way =
   | Borrowed(line: Address[Wire])
   | Within(tx: Address[Transaction])
@@ -334,8 +337,8 @@ fn start_copy(way: Way, sql: String, is_in: Bool) Result[Void, String] do
   via(way, line -> call StartCopy(sql, place, is_in) on line within time.infinity)
 end
 
-## Sends much data into a table, with `copy ... from stdin`, and says how many rows that were. `make`
-## sends it in pieces, so it can be more than the memory holds:
+## Bulk inserts data into a table with `copy ... from stdin`, and returns the number of rows. `make`
+## sends the data in chunks, so it never has to fit in memory as a whole:
 ##
 ## ```swarm
 ## #| import bytes
@@ -354,9 +357,9 @@ end
 ## end
 ## ```
 ##
-## All rows count together or not at all. They do not count if `make` gives an `Err` or crashes. It runs in
-## an actor of its own, and is stopped if the server wants no more of it, as after a row that does not
-## fit. In a transaction, nothing else goes to its address until this is done.
+## The operation is atomic: nothing is inserted if `make` returns an `Err` or crashes. `make` runs in a
+## separate actor, and is stopped if the server reports an error, for example for an invalid row. In a
+## transaction, other statements return an `Err` until this is done.
 pub fn copy_in(db: Address[Database], sql: String, make: fn(Address[Copy]) Result[Void, String]) Result[Int, String] do
   on_a_way(db, way -> do
     start_copy(way, sql, true)?
@@ -364,11 +367,11 @@ pub fn copy_in(db: Address[Database], sql: String, make: fn(Address[Copy]) Resul
   end)
 end
 
-# Has the data go to the server, and hears how it ends. The task goes along with it.
+# Sends the data to the server, and waits for the result. The task ends together with this server.
 server Copier(way: Way) do
   state work: Option[Task[Void]] = None
   state waiting: Option[Caller[Result[Int, String]]] = None
-  # What came since something went to the server, the last piece in front.
+  # The chunks since the last write, the newest first.
   state kept: List[Bytes] = []
   state size: Int = 0
 
@@ -407,7 +410,7 @@ server Copier(way: Way) do
   end
 end
 
-# Small pieces go together, up to so many bytes.
+# Small chunks are buffered up to this many bytes.
 ENOUGH = 65_536
 
 fn send_all(way: Way, pieces: List[Bytes]) Result[Void, String] do
@@ -431,8 +434,8 @@ fn finish(waiting: Option[Caller[Result[Int, String]]], found: Result[Int, Strin
   end
 end
 
-## One row for `copy ... from stdin`, in the format that it has without `with (...)`: the texts of its
-## columns as Postgres writes them, and `None` for NULL. No text can break out of its place.
+## Encodes one row for `copy ... from stdin` in the default text format. The fields are strings in the
+## notation of PostgreSQL, and `None` is NULL. Special characters are escaped.
 pub fn line(fields: List[Option[String]]) Bytes do
   texts = lists.map(fields, field -> match field do
     None -> "\\N"
@@ -441,9 +444,9 @@ pub fn line(fields: List[Option[String]]) Bytes do
   strings.bytes(lists.join(texts, "\t") + "\n")
 end
 
-## Goes through what `copy ... to stdout` gives, piece by piece, so it can be more than the memory
-## holds. `f` gets what it made of the pieces before and the next one, and the server waits for it.
-## With an `Err` it ends at once. A piece is one or several whole rows:
+## Reduces the output of `copy ... to stdout` chunk by chunk, so it never has to fit in memory as a
+## whole. `f` receives the accumulator and the next chunk, and the server waits for it (backpressure).
+## An `Err` stops it early. A chunk consists of one or several complete rows:
 ##
 ## ```swarm
 ## #| import bytes
@@ -459,13 +462,13 @@ end
 ## end
 ## ```
 ##
-## In a transaction, nothing else goes to its address until this is done. If `f` ends it early there, the
-## transaction is over too.
+## In a transaction, other statements return an `Err` until this is done. If `f` stops it early there,
+## the transaction is aborted.
 pub fn fold_copy[A](db: Address[Database], sql: String, first: A, f: fn(A, Bytes) Result[A, String]) Result[A, String] do
   on_a_way(db, way -> do
     start_copy(way, sql, false)?
     made = fold_pieces(way, first, f)
-    # Whatever is left of it, nobody wants.
+    # Discards the remaining data.
     via(way, line -> call Settle on line within time.infinity)
     made
   end)
@@ -478,8 +481,8 @@ fn fold_pieces[A](way: Way, so_far: A, f: fn(A, Bytes) Result[A, String]) Result
   end
 end
 
-## Goes through the rows of a query one by one, so they can be more than the memory holds. `f` gets
-## what it made of the rows before and the next one. With an `Err` it ends at once.
+## Reduces the rows of a query one by one, so they never have to fit in memory as a whole. `f` receives
+## the accumulator and the next row. An `Err` stops it early.
 ##
 ## ```swarm
 ## #| import pg
@@ -492,21 +495,21 @@ end
 ## end
 ## ```
 ##
-## The rows come in pieces of about 256 KB, and all of them are as they were at the start. With a pool, it is a
-## transaction of its own, in which `f` runs. With the address of a transaction, `f` can send other
-## statements there in between.
+## The rows are fetched through a portal in batches of about 256 KB, and all of them come from the same
+## snapshot. With a pool, `f` runs in a transaction of its own. With the address of a transaction, `f`
+## can send other statements to it in between.
 pub fn fold_rows[A, B, V](db: Address[Database], of: Type[A], sql: String, values: V, first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
   begin_fold(db, of, filled(sql, values, FIRST_ROWS), first, f)
 end
 
-## The same for a query without values.
+## Like `fold_rows` with `values`, for a query without parameters.
 pub fn fold_rows[A, B](db: Address[Database], of: Type[A], sql: String, first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
   begin_fold(db, of, bare(sql, FIRST_ROWS), first, f)
 end
 
 FIRST_ROWS = 10
 MOST_ROWS = 5_000
-# So many bytes should come at once.
+# The target size of a batch in bytes.
 PIECE = 262_144
 
 fn begin_fold[A, B](db: Address[Database], of: Type[A], job: Result[Job, String], first: B, f: fn(B, A) Result[B, String]) Result[B, String] do
@@ -532,7 +535,8 @@ fn fold_answers[A, B](tx: Address[Transaction], of: Type[A], portal: String, ans
   if not answer.has_more do
     return Ok(now)
   end
-  # Large rows come one by one, and small ones many at once.
+  # The batch size depends on the size of the rows: large rows are fetched one by one, small ones in
+  # large batches.
   most = lists.length(rows) * PIECE / math.max(bytes.length(answer.rows), 1) |> math.max(1) |> math.min(MOST_ROWS)
   more = known(call Through(line -> call More(portal, most) on line within time.infinity) on tx within time.infinity)?
   fold_answers(tx, of, portal, more, columns, now, f)
@@ -544,17 +548,17 @@ fn fold_list([row | more], so_far, f), do: fold_list(more, f(so_far, row)?, f)
 
 # ---- channels
 
-## Says something on a channel, to everybody who listens there. In a transaction they hear it when that
-## counts, and never if it does not. The text can have up to 8,000 bytes, so it is best a key, and the rest
-## stands in a table.
+## Sends a notification to all listeners of a channel. In a transaction it is delivered on commit, and
+## never after a rollback. The payload `text` is limited to 8,000 bytes, so it is best to send a key,
+## and to store the data in a table.
 pub fn notify(db: Address[Database], channel: String, text: String) Result[Void, String] do
   allowed(channel)?
   call Run("select pg_notify($1, $2)", (channel, text)) on db?
   Ok()
 end
 
-## Tells an actor everything that is said on these channels from now on, as `Notified(channel, text)`.
-## Any server with that message and `Missed` can hear it:
+## Subscribes an actor to channels. It receives every notification as `Notified(channel, text)`. Any
+## server that handles this message and `Missed` can subscribe:
 ##
 ## ```swarm
 ## #| import io
@@ -570,10 +574,11 @@ end
 ## end
 ## ```
 ##
-## It has a connection of its own, beside those of the pool. If that breaks, it makes a new one, tries
-## again as long as it takes, and then sends `Missed`: nobody keeps what was said in between. So what counts
-## stands in a table, and a message only says that it is worth a look. It ends with the actor or
-## with the pool, or with `cast Close on` what this gives.
+## It uses a dedicated connection in addition to those of the pool. If the connection is lost, it
+## reconnects with an exponential backoff, and then sends `Missed`, as PostgreSQL does not keep
+## notifications for disconnected clients. So store important data in a table, and use a notification
+## only as a signal to query it. The subscription ends with the actor or the pool, or with `cast Close
+## on` the returned address.
 pub fn listen(db: Address[Pool], channels: List[String], to: Address[Listener]) Result[Address[Listening], String] do
   if lists.is_empty(channels) do
     return Err("there is no channel to listen to")
@@ -593,7 +598,7 @@ fn start_listening(settings: Settings, channels: List[String], to: Address[Liste
   end
 end
 
-# Postgres would cut a longer name off where it listens, and then nobody ever hears anything.
+# PostgreSQL truncates longer names in `listen`, so the notifications would never arrive.
 fn allowed(channel: String) Result[Void, String] do
   size = bytes.length(strings.bytes(channel))
   if size == 0 or size > 63 or strings.contains(channel, "\0") do
@@ -625,7 +630,7 @@ end
 
 fn own_names[A](_: A) Map[String, String], do: names_of(A)
 
-# What the fields of a struct with a `Name` are called in JSON.
+# Maps the column names of the fields of a struct to their JSON names.
 fn names_of[A](of: Type[A]) Map[String, String] do
   if strings.starts_with(reflection.name(of), "Map[") do
     return {}
@@ -633,7 +638,7 @@ fn names_of[A](of: Type[A]) Map[String, String] do
   match shape(of) do
     Fields -> do
       fields = reflection.fields(of)
-      # Its own name fits too, unless another field is called so in tables.
+      # The field name works too, unless it is the column name of another field.
       own = lists.map(fields, field -> (field.name, in_json(field)))
       maps.from(own + lists.map(fields, field -> (options.unwrap_or(reflection.note(field, Name), in_json(field)), in_json(field))))
     end
@@ -645,10 +650,10 @@ end
 
 fn in_json(field: reflection.Field) String, do: options.unwrap_or(reflection.note(field, json.Name), field.name)
 
-# How a row becomes a value: by the names of its columns, by their order, or as its only one.
+# How a row is decoded: by column names, by column order, or as a single value.
 type Shape = Fields | Order | Single | Parts(all: List[Part])
 
-# The columns of one part of a tuple. If it can be missing, it is when all of them are NULL.
+# The columns of one element of a tuple. An optional element is `None` if all of them are NULL.
 struct Part do
   labels: List[String] = []
   can_miss: Bool
@@ -666,7 +671,7 @@ fn shape[A](of: Type[A]) Shape do
   if strings.starts_with(name, "List[") or strings.starts_with(name, "Option[") or lists.contains(SIMPLE, name) do
     return Single
   end
-  match reflection.shapes(of) do
+  match reflection.variants(of) do
     [one] when name == one.name or strings.starts_with(name, one.name + "[") -> if lists.is_empty(one.fields) do Single else Fields end
     _ -> Single
   end
@@ -704,14 +709,14 @@ end
 
 PART = r"^([0-9]{1,4})(\??)(?:\.(.*))?$"
 
-# Where columns say with their names to which part of a tuple they belong, as `0.id`, `0.name` and
-# `1?.id` do.
+# Handles column aliases that name the element of a tuple they belong to, like `0.id`, `0.name` and
+# `1?.id`.
 fn parts_of_row(columns: List[Column]) Option[Shape] do
   names = lists.map(columns, column -> column.name)
   if not lists.any(names, name -> strings.contains(name, ".")) or not lists.all(names, name -> regex.matches(name, PART)) do
     return None
   end
-  # Those of one part stand beside each other.
+  # The columns of an element have to be adjacent.
   parts = lists.reduce(names, [], (parts, name) -> do
     part = regex.replace(name, PART, "$1")
     if lists.last(parts) == Some(part) do parts else parts + [part] end
@@ -721,7 +726,7 @@ fn parts_of_row(columns: List[Column]) Option[Shape] do
   end
   Some(Parts(lists.map(parts, part -> do
     own = lists.filter(names, name -> regex.replace(name, PART, "$1") == part)
-    # Something that is there after the dot makes it a field.
+    # With a name after the dot, the element is a struct.
     Part(
       labels: lists.map(own, name -> json.write(regex.replace(name, PART, "$3"))),
       can_miss: lists.any(own, name -> regex.replace(name, PART, "$2") == "?"),
@@ -745,19 +750,19 @@ fn together([part | more], fields) do
   [made | together(more, lists.drop(fields, count))]
 end
 
-# ---- the way in
+# ---- connecting
 
-## What `Pool` needs to know, from an address like `connect` takes.
+## Parses a connection URL, as `connect` takes it, into the settings of a `Pool`.
 pub fn settings(address: String) Result[Settings, String], do: url.read(address)
 
-## Connects to a database, at an address like `postgres://name:password@host:5432/database`. An `Err`
-## says why that does not work. Behind a `?` can stand, with `&` between them:
+## Connects to a database with a connection URL like `postgres://name:password@host:5432/database`. An
+## `Err` contains the reason if that fails. These parameters are supported after a `?`, separated by
+## `&`:
 ##
-## - `sslmode=require`: everything goes over TLS, and the server has to prove who it is.
-##   `sslrootcert=ca.pem` names a file with the certificates to trust.
-## - `pool=20`: at most so many connections, and 10 if nothing is said. They are made when they are
-##   needed.
-## - Everything that Postgres knows, like `statement_timeout=5000` or `application_name=shop`.
+## - `sslmode=require`: encrypts the connection with TLS, and always verifies the certificate of the
+##   server. `sslrootcert=ca.pem` is a file with the trusted root certificates.
+## - `pool=20`: the maximum number of connections, 10 by default. They are opened on demand.
+## - All run-time parameters of PostgreSQL, like `statement_timeout=5000` or `application_name=shop`.
 pub fn connect(address: String) Result[Address[Pool], String] do
   db = spawn Pool(url.read(address)?)
   match call Run("") on db within time.infinity do
@@ -769,21 +774,21 @@ pub fn connect(address: String) Result[Address[Pool], String] do
   end
 end
 
-## How the nodes of a cluster find each other through a database that all of them use:
-## `cluster.Settings(find: pg.nodes(db), ...)`. Each of them writes down where it is, in the table
-## `cluster_nodes`, and is taken off that list 30 seconds after it was last heard of.
+## Node discovery for a cluster, through a database that all nodes share: `cluster.Settings(find:
+## pg.nodes(db), ...)`. Each node registers its address in the table `cluster_nodes`, and is removed 30
+## seconds after its last heartbeat.
 ##
-## The address of a node is the one that Postgres sees, so nobody has to know their own. That does not
-## work through a proxy like PgBouncer, nor if other nodes cannot reach that address.
+## The address of a node is the client address that PostgreSQL sees, so it needs no configuration. That
+## does not work through a proxy like PgBouncer, or if the other nodes cannot reach that address.
 pub fn nodes(db: Address[Pool]) fn() List[String], do: nodes(db, 7000)
 
-## The same for nodes that wait for others at another port.
+## Like `nodes(db)`, for nodes that listen on another cluster port than 7000.
 pub fn nodes(db: Address[Pool], port: Int) fn() List[String], do: () -> look_for_nodes(db, port)
 
 fn look_for_nodes(db: Address[Pool], port: Int) List[String] do
   found = match note_node(db, port) do
     Err(why) when code(why) == Some("42P01") -> do
-      # Another node may make the table at the same moment, and then its table is as good.
+      # Another node may create the table concurrently. An error is ignored, as the table exists then.
       _ = call Run(NODES) on db
       note_node(db, port)
     end
@@ -794,7 +799,7 @@ end
 
 NODES = "create table if not exists cluster_nodes (address text primary key, seen timestamptz not null)"
 
-# This node, and then all of them.
+# Registers this node, and returns the addresses of all nodes.
 fn note_node(db: Address[Pool], port: Int) Result[List[String], String] do
   own: Option[Option[String]] = call First("""
     select case family(inet_client_addr()) when 6 then '[' || host(inet_client_addr()) || ']'
@@ -812,8 +817,8 @@ fn note_node(db: Address[Pool], port: Int) Result[List[String], String] do
   call Query("select address from cluster_nodes order by address") on db
 end
 
-## The code of an `Err`, if it comes from Postgres: `23505` for a value that has to be unique and is
-## there already. All of them: https://www.postgresql.org/docs/current/errcodes-appendix.html
+## Returns the SQLSTATE error code of an `Err` from PostgreSQL, like `23505` for a violated unique
+## constraint. The list of all codes: https://www.postgresql.org/docs/current/errcodes-appendix.html
 pub fn code(why: String) Option[String] do
   match regex.find(why, r"\(([0-9A-Z]{5})\)$") do
     Some(Match(groups: [found], ..)) -> found

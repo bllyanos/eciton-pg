@@ -1,4 +1,4 @@
-# Where a database is: `postgres://name:password@host:5432/database?sslmode=require`.
+# Parses connection URLs: `postgres://name:password@host:5432/database?sslmode=require`.
 
 import bytes
 import lists
@@ -14,17 +14,17 @@ pub struct Settings do
   user: String
   password: String = ""
   database: String
-  ## Whether everything goes over TLS, and the server has to prove who it is.
+  ## Whether the connection uses TLS, with a verified server certificate.
   is_secure: Bool = false
-  ## A file with the certificates to trust. Empty means those of the system.
+  ## A file with the trusted root certificates. If it is empty, those of the system are used.
   certificates: String = ""
-  ## How many connections there are at most.
+  ## The maximum number of connections.
   pool: Int = 10
-  ## What the server is told at the start, like `statement_timeout`.
+  ## Run-time parameters for the startup message, like `statement_timeout`.
   options: List[(String, String)] = []
 end
 
-# What an error says never holds the address, as a password is in there.
+# Error messages never contain the URL, as it can contain a password.
 pub fn read(text: String) Result[Settings, String] do
   parts = regex.find(text, r"^postgres(?:ql)?://(?:([^/?#]*)@)?(\[[^\]/?#]*\]|[^:/?#@]*)(?::([0-9]+))?(?:/([^?#]*))?(?:\?([^#]*))?$")
   match parts do
@@ -81,9 +81,9 @@ fn take([pair | more], so_far) do
         return Err("a pool has 1 to 1000 connections, and not `#{value}`")
       end
     end
-    # Others send these along, and they mean nothing here.
+    # Connection URLs for other clients can contain these. They have no effect here.
     _ when lists.contains(["channel_binding", "sslnegotiation", "gssencmode", "target_session_attrs", "connect_timeout"], key) -> so_far
-    # What is read from the server depends on these.
+    # The decoding of values depends on these.
     _ when lists.contains(["user", "database", "replication", "client_encoding", "datestyle", "timezone", "intervalstyle", "bytea_output"], strings.lower(key)) -> do
       return Err("`#{key}` cannot be set behind the `?`")
     end
@@ -92,7 +92,7 @@ fn take([pair | more], so_far) do
   take(more, next_one)
 end
 
-# `%40` is `@`, and what is no letter then stays as it was written.
+# Percent-decoding: `%40` is `@`. Invalid UTF-8 is kept as it was written.
 fn plain(text: String) String do
   regex.replace_with(text, "(?:%[0-9A-Fa-f][0-9A-Fa-f])+", found -> do
     data = bytes.from_hex(strings.replace(found.text, "%", "")) |> results.unwrap_or(b"")

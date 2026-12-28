@@ -1,4 +1,4 @@
-# The connection that only listens, for `pg.listen`.
+# The dedicated connection of `pg.listen`.
 
 import actors
 import lists
@@ -12,25 +12,28 @@ import tasks
 import tcp
 import time
 
-## What `listen` tells: every server with these two messages can hear it.
+## The messages that `listen` sends. Every server that handles both can subscribe.
 pub protocol Listener do
-  ## Somebody said this on a channel. The text is empty if they said none.
+  ## A notification on a channel. `text` is its payload, which can be empty.
   on Notified(channel: String, text: String)
-  ## The connection was gone for a while, and what was said then is lost. So look at the tables again.
+  ## The connection was lost for a while, and with it all notifications in between. Query the tables
+  ## again.
   on Missed()
 end
 
-# So long it listens before it looks whether it still has to.
+# The timeout of a single read. Between two reads, the connection can handle other messages, like
+# `Close`.
 TURN = 500
-# After so many turns without a word it asks whether the server is still there, and waits so long for that.
+# After this many reads without data, an empty query checks that the server is alive. Its timeout is
+# `PATIENCE`.
 SILENCE = 60
 PATIENCE = 10_000
-# The longest pause before it tries to connect again.
+# The maximum delay between two attempts to reconnect.
 LONGEST = 30_000
 
-## Tells an actor what comes on some channels, until that one or the pool ends.
+## Forwards the notifications of some channels to an actor, until that actor or the pool ends.
 pub server Listening(settings: Settings, channels: List[String], to: Address[Listener], pool: Address) do
-  # The task has the connection, so both go along with this server.
+  # The task owns the connection, so both end together with this server.
   state work: Option[Task[Void]] = None
 
   on Begin() Result[Void, String] from caller do
@@ -59,7 +62,7 @@ fn go_on(settings: Settings, channels: List[String], to: Address[Listener], line
   cast Close on connection
   log.warn("the connection that listens broke", {"channels": lists.join(channels, ", "), "reason": why})
   line = again(settings, channels, 500)
-  # It listens already, so whoever looks now misses nothing.
+  # It is subscribed again already, so a query from now on misses nothing.
   cast Missed on to
   go_on(settings, channels, to, line)
 end
@@ -75,7 +78,7 @@ fn again(settings: Settings, channels: List[String], pause: Int) (Address[OpenCo
   end
 end
 
-# A connection that listens, and what came over it since.
+# A subscribed connection, and the data received since.
 fn enter(settings: Settings, channels: List[String]) Result[(Address[OpenConnection], Bytes), String] do
   connection = wire.enter_one(settings)?
   sql = channels |> lists.map(c -> "listen \"" + strings.replace(c, "\"", "\"\"") + "\"") |> lists.join("; ")
@@ -91,8 +94,7 @@ fn do_begin(connection: Address[OpenConnection], sql: String, have: Bytes) Resul
   settled(connection, have, b"")
 end
 
-# Everything until the server is ready. What it tells in the meantime is no part of an answer, so
-# it is kept.
+# Reads until the server is ready. Notifications can arrive in the meantime, and are kept.
 fn settled(connection: Address[OpenConnection], have: Bytes, told: Bytes) Result[Bytes, String] do
   note, rest = wire.next_note(connection, have, Some(PATIENCE))?
   match note.kind do
@@ -103,16 +105,16 @@ fn settled(connection: Address[OpenConnection], have: Bytes, told: Bytes) Result
   end
 end
 
-# Tells what comes, and gives back why nothing comes any more. Whoever has much to do makes this wait,
-# and then the server keeps the rest.
+# Forwards notifications, and returns the reason when the connection ends. A slow receiver blocks this,
+# and the server buffers the rest (backpressure).
 fn hear(connection: Address[OpenConnection], have: Bytes, to: Address[Listener], silent: Int) String do
   have = tell(have, to)
-  # In short turns, as a connection that waits for more does not hear that it is not needed any more.
+  # With a short timeout, as a connection that is blocked in a read cannot handle `Close`.
   match call Read(TURN) on connection within time.infinity do
     Ok(Some(more)) -> hear(connection, have + more, to, 0)
     Ok(None) -> "the server closed it"
     Err(why) when silent < SILENCE and strings.starts_with(why, "nothing came") -> hear(connection, have, to, silent + 1)
-    # One that is gone without a word is only silent too.
+    # A connection that was lost without notice looks the same as an idle one.
     Err(_) -> match do_begin(connection, "", have) do
       Ok(told) -> hear(connection, told, to, 0)
       Err(why) -> why
@@ -120,7 +122,7 @@ fn hear(connection: Address[OpenConnection], have: Bytes, to: Address[Listener],
   end
 end
 
-# Gives what is not whole yet.
+# Returns the bytes of an incomplete message.
 fn tell(have: Bytes, to: Address[Listener]) Bytes do
   match have do
     <<b"A", size: U32, _: U32, body: Bytes(size - 8) | rest>> -> do

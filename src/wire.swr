@@ -1,4 +1,4 @@
-# One connection, in the protocol 3.0 of Postgres.
+# A single connection, with version 3.0 of the PostgreSQL frontend/backend protocol.
 
 import bytes
 import crypto
@@ -15,17 +15,17 @@ import strings
 import tcp
 import time
 
-## Where a statement stands: in no transaction, at the start or the end of one, or in there.
+## The position of a statement: outside of a transaction, at its begin or end, or inside.
 pub type Place = Alone | Begins | Inside | Ends
 
-## A statement. Without `values` it can be several, with `;` between them.
+## A statement. Without `values` it can be several statements, separated by `;`.
 pub struct Job do
   sql: String
   values: Option[List[Value]] = None
   place: Place = Alone
-  ## At most so many rows. 0 is all of them.
+  ## The maximum number of rows. 0 is no limit.
   most: Int = 0
-  ## With a name, the rows after those can still be fetched, with `More`.
+  ## With a name, the remaining rows can be fetched later with `More`.
   portal: String = ""
 end
 
@@ -34,29 +34,28 @@ pub struct Column do
   kind: Kind
 end
 
-## What came back. The rows are still as the server sent them.
+## The response to a statement. `rows` is not decoded yet.
 pub struct Answer do
   problem: Option[String] = None
   columns: List[Column] = []
   rows: Bytes = b""
-  ## How many rows it changed.
+  ## The number of affected rows.
   count: Int = 0
-  ## What the last statement was.
+  ## The command tag of the last statement.
   tag: String = ""
-  ## `I`, or `T` in a transaction, or `E` in one that failed.
+  ## The transaction status: `I` is idle, `T` in a transaction, and `E` in a failed transaction.
   status: String = ""
-  ## Whether there are more rows than it was asked for.
+  ## Whether there are more rows than `most`.
   has_more: Bool = false
 end
 
-## A `copy` that goes on: data on its way to the server, or from there. What came and was not used
-## yet is in there.
+## A `copy` in progress, to or from the server. It holds data that was received but not processed yet.
 pub type Copying =
   | Nothing
   | Sends(heard: Bytes)
   | Gets(have: Bytes, last: Option[Answer])
 
-# A statement that the server knows by a name.
+# A prepared statement.
 struct Known do
   name: String
   places: List[Kind]
@@ -69,17 +68,17 @@ struct Line do
   count: Int = 0
 end
 
-# So many statements are kept.
+# The maximum number of prepared statements for each connection.
 MOST_KNOWN = 200
 PATIENCE = 10_000
 OVER = "this transaction is over already"
 BUSY = "a `copy` goes on over this connection, so it takes no statement until that is done"
 BROKE = "the connection broke in the middle of a `copy`: "
-# A larger piece goes in several messages.
+# Larger chunks are split into several messages.
 LONGEST = 1_000_000
 TEXT_WITH_ZERO = "a text of Postgres cannot have the character 0 in it"
 
-## Keeps one connection, and makes a new one when the old one is gone.
+## Owns one connection, and reconnects when it is lost.
 pub server Wire(settings: Settings) do
   state line: Option[Line] = None
   state is_over: Bool = true
@@ -94,12 +93,12 @@ pub server Wire(settings: Settings) do
       if job.place == Inside do
         return failed(BUSY)
       end
-      # Whoever copied is gone, and only a new connection is sure to be in order.
+      # The copying actor is gone, and only a new connection is guaranteed to be in a valid state.
       hang_up(line)
       reply failed(BUSY) with (line: None, is_over: true, copying: Nothing)
     end
     answer, left = if is_inside do go_on(line, job) else start(line, settings, job) end
-    # Whoever says `commit` by hand would go on without a transaction.
+    # After a manual `commit`, the caller would continue without a transaction.
     if job.place == Inside and answer.problem == None and answer.status == "I" do
       reply failed("`commit` and `rollback` belong to `pg.transaction`") with (line: left, is_over: true)
     else
@@ -107,7 +106,7 @@ pub server Wire(settings: Settings) do
     end
   end
 
-  ## The next rows of a statement in a transaction that began with a `portal`.
+  ## Fetches the next rows of a statement that was started with a `portal`, inside a transaction.
   on More(portal: String, most: Int) Answer do
     if is_over or line == None do
       return failed(OVER)
@@ -119,14 +118,14 @@ pub server Wire(settings: Settings) do
     reply answer with (line: left, is_over: left == None)
   end
 
-  ## Forgets the rest of its rows.
+  ## Closes the portal, and discards its remaining rows.
   on Shut(portal: String) do
     if not is_over and line != None and copying == Nothing do
       _ = ask(options.unwrap(line).connection, message("C", b"P" + ended(portal)) + sync(), false)
     end
   end
 
-  ## Begins a `copy` from or to this side. Until it ends, there is nothing else on this connection.
+  ## Starts a `copy` to or from the server. Until it ends, the connection accepts no other statement.
   on StartCopy(sql: String, place: Place, is_in: Bool) Result[Void, String] do
     if place == Inside and is_over do
       return Err(OVER)
@@ -140,7 +139,7 @@ pub server Wire(settings: Settings) do
       Ok(there) -> match open_copy(there.connection, sql, is_in) do
         Ok(Nothing) -> reply Err(if is_in do "this is no `copy ... from stdin`" else "this is no `copy ... to stdout`" end) with (line: Some(there))
         Ok(begun) -> reply Ok() with (line: Some(there), copying: begun)
-        # The server said no, and goes on.
+        # The server refused the statement, and the connection is still usable.
         Err((why, true)) -> reply Err(why) with (line: Some(there))
         Err((why, false)) -> do
           hang_up(Some(there))
@@ -150,7 +149,7 @@ pub server Wire(settings: Settings) do
     end
   end
 
-  ## Sends some data of a `copy`. An `Err` says that the server wants no more of it.
+  ## Sends a chunk of a `copy`. An `Err` means that the server has aborted it.
   on Piece(data: Bytes) Result[Void, String] do
     match (line, copying) do
       (Some(there), Sends(heard)) -> match send_piece(there.connection, data, heard) do
@@ -167,7 +166,7 @@ pub server Wire(settings: Settings) do
     end
   end
 
-  ## All data is there, or a problem says why nothing of it counts.
+  ## Ends a `copy` after all data was sent, or aborts it with a `problem`.
   on EndCopy(problem: Option[String]) Answer do
     match (line, copying) do
       (Some(there), Sends(heard)) -> do
@@ -175,7 +174,7 @@ pub server Wire(settings: Settings) do
           None -> message("c", b"")
           Some(why) -> message("f", ended(strings.replace(why, "\0", "")))
         end
-        # What it heard already may be all that it will.
+        # The data received so far may already contain the complete response.
         answer, left = kept(end_copy(there, last + sync(), heard))
         reply answer with (line: left, copying: Nothing, is_over: left == None or answer.status == "I")
       end
@@ -183,7 +182,7 @@ pub server Wire(settings: Settings) do
     end
   end
 
-  ## The next data of a `copy`, and `None` at its end.
+  ## Returns the next chunk of a `copy`, and `None` at its end.
   on NextPiece() Result[Option[Bytes], String] do
     match (line, copying) do
       (Some(there), Gets(have, None)) -> match get_piece(there.connection, have) do
@@ -199,8 +198,8 @@ pub server Wire(settings: Settings) do
     end
   end
 
-  ## Whoever had this connection is done with it. If they left in the middle of something, it cannot
-  ## be used any more, and the next statement makes a new one.
+  ## The user of this connection is done with it. If a `copy` is still in progress, the connection is
+  ## closed, and the next statement opens a new one.
   on Settle() do
     if copying != Nothing do
       hang_up(line)
@@ -234,7 +233,7 @@ fn start(line: Option[Line], settings: Settings, job: Job) (Answer, Option[Line]
     Ok(line) -> do
       answer, line = kept(run(line, job))
       match line do
-        # It would belong to whoever comes next.
+        # The open transaction would leak to the next user of the connection.
         Some(there) when job.place == Alone and answer.status != "I" -> do
           _, line = kept(run(there, Job(sql: "rollback")))
           why = options.unwrap_or(answer.problem, "a statement cannot leave a transaction open: `pg.transaction` makes one")
@@ -246,7 +245,7 @@ fn start(line: Option[Line], settings: Settings, job: Job) (Answer, Option[Line]
   end
 end
 
-# A connection that broke is gone, and nobody knows how far the server was.
+# A broken connection is dropped, and it is unknown whether the statement was executed.
 fn kept(done: Result[(Answer, Line), String]) (Answer, Option[Line])
 fn kept(Ok(both)) do
   answer, line = both
@@ -266,7 +265,7 @@ fn ready(line: Option[Line], settings: Settings) Result[Line, String] do
   Ok(Line(connection: enter_one(settings)?))
 end
 
-## A new connection that is ready for statements.
+## Opens a connection, and returns it when it is ready for statements.
 pub fn enter_one(settings: Settings) Result[Address[OpenConnection], String] do
   connection = tcp.open(settings.host, settings.port)?
   match greet(connection, settings) do
@@ -291,7 +290,7 @@ pub struct Note do
   body: Bytes
 end
 
-## All messages but the rows, and what a `copy` gives.
+## Returns all messages except rows and the data of a `copy`.
 pub fn notes(data: Bytes) List[Note]
 pub fn notes(<<b"D", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
 pub fn notes(<<b"d", size: U32, _: Bytes(size - 4) | rest>>), do: notes(rest)
@@ -300,8 +299,8 @@ pub fn notes(_), do: []
 
 pub fn text(data: Bytes) String, do: strings.from_bytes(data) |> results.unwrap_or("?")
 
-## How far the whole messages go, and which one ends them: `Z` when the server is done, `G` when it
-## wants data, and nothing if more has to come.
+## Returns the offset after the last complete message, and the type of the message that ends the
+## response: `Z` (ReadyForQuery), `G` (CopyInResponse), or an empty string if it is incomplete.
 pub fn progress(data: Bytes, at: Int) (Int, String) do
   match bytes.slice(data, at, at + 5) do
     <<kind: Bytes(1), size: U32>> -> do
@@ -318,7 +317,7 @@ pub fn progress(data: Bytes, at: Int) (Int, String) do
   end
 end
 
-## Sends something, and gives all that comes until the server is done.
+## Sends a request, and returns the complete response.
 pub fn ask(connection: Address[OpenConnection], data: Bytes, is_simple: Bool) Result[Bytes, String] do
   call Write(data) on connection within time.infinity?
   gather(connection, is_simple, b"", [])
@@ -333,7 +332,7 @@ fn gather(connection: Address[OpenConnection], is_simple: Bool, have: Bytes, don
   end
   if last == "G" do
     no = message("f", ended("`copy from stdin` does not work here"))
-    # It did not listen to the one before.
+    # The server ignores `Sync` during a `copy`, so it has to be sent again.
     call Write(if is_simple do no else no + sync() end) on connection within time.infinity?
     return gather(connection, is_simple, rest, done)
   end
@@ -363,7 +362,7 @@ fn run(line: Line, job: Job) Result[(Answer, Line), String] do
   end
 end
 
-# For what never got to the server.
+# The status after a statement that was never sent to the server.
 fn status_of(job: Job) String, do: if job.place == Alone do "I" else "T" end
 
 fn prepared(line: Line, job: Job, values: List[Value], again: Bool) Result[(Answer, Line), String] do
@@ -385,7 +384,8 @@ fn prepared(line: Line, job: Job, values: List[Value], again: Bool) Result[(Answ
   end
 end
 
-# Programs that write values into their statements would fill the memory of the server.
+# Programs that interpolate values into SQL would otherwise fill the memory of the server with prepared
+# statements.
 fn make_room(line: Line, job: Job) Result[Line, String] do
   if maps.length(line.known) < MOST_KNOWN or job.place == Inside do
     return Ok(line)
@@ -406,7 +406,7 @@ fn bound(line: Line, job: Job, known: Known, values: List[Value], again: Bool) R
   answer = answer_of(notes(got))
   if is_stale(answer) do
     line = line with (known: maps.remove(line.known, job.sql))
-    # Nothing was done yet, so it can be said once more, unless a transaction failed by it.
+    # Nothing was executed, so it is safe to retry, unless the error aborted a transaction.
     return if again and answer.status == "I" do prepared(line, job, values, false) else Ok((answer, line)) end
   end
   Ok((answer with (columns: known.columns, rows: got), line))
@@ -417,7 +417,7 @@ fn fetch(line: Line, portal: String, most: Int) Result[(Answer, Line), String] d
   Ok((answer_of(notes(got)) with (rows: got), line))
 end
 
-# The table changed since, or somebody between us and the server gave us another connection.
+# The schema has changed since, or a proxy like PgBouncer has switched to another server connection.
 fn is_stale(answer: Answer) Bool do
   why = options.unwrap_or(answer.problem, "")
   strings.contains(why, "cached plan must not change result type") or regex.contains(why, r"\(26000\)$")
@@ -476,7 +476,7 @@ fn changed(tag: String) Int do
   end
 end
 
-## `duplicate key value violates unique constraint "users_email_key" (23505)`
+## Formats an error like `duplicate key value violates unique constraint "users_email_key" (23505)`
 pub fn problem(body: Bytes) String do
   fields = text(body) |> strings.split("\0")
   field = letter -> fields |> lists.find(f -> strings.starts_with(f, letter)) |> options.unwrap_or(letter) |> regex.replace("^.", "")
@@ -511,7 +511,7 @@ fn columns(data: Bytes) List[Column] do
   end
 end
 
-## Every row of an answer, with the texts of its fields as JSON.
+## Decodes every row of a response. `f` receives its fields as JSON.
 pub fn rows[A](data: Bytes, columns: List[Column], f: fn(List[String]) A) List[A]
 pub fn rows(<<b"D", size: U32, _: U16, fields: Bytes(size - 6) | rest>>, columns, f), do: [f(fields_of(fields, columns)) | rows(rest, columns, f)]
 pub fn rows(<<_: U8, size: U32, _: Bytes(size - 4) | rest>>, columns, f), do: rows(rest, columns, f)
@@ -524,16 +524,17 @@ fn fields_of(_, _), do: []
 
 # ---- copy: https://www.postgresql.org/docs/current/protocol-flow.html#PROTOCOL-COPY
 
-# `Nothing` if it was another statement. An `Err` says whether the connection is still in order.
+# Returns `Nothing` for any other statement. The Bool of an `Err` is whether the connection is still
+# usable.
 fn open_copy(connection: Address[OpenConnection], sql: String, is_in: Bool) Result[Copying, (String, Bool)] do
   if strings.contains(sql, "\0") do
     return Err((TEXT_WITH_ZERO, true))
   end
-  # Anything else would be done before we know that it is none.
+  # Any other statement would be executed before we notice that it is no `copy`.
   if not regex.contains(strings.lower(sql), r"^\s*copy\s") do
     return Ok(Nothing)
   end
-  # Only this way it cannot be several statements.
+  # The extended query protocol allows only a single statement.
   parse = message("P", b"\0" + ended(sql) + <<0: U16>>)
   bind = message("B", b"\0\0" + <<0: U16, 0: U16, 0: U16>>)
   call Write(parse + bind + message("E", b"\0" + <<0: U32>>) + sync()) on connection within time.infinity |> broken?
@@ -558,7 +559,7 @@ fn wait_for_copy(connection: Address[OpenConnection], have: Bytes, is_in: Bool, 
   end
 end
 
-# Gives everything that the server said in the meantime, which is only something if it has a problem.
+# Returns what the server has sent in the meantime, which is only something if there is an error.
 fn send_piece(connection: Address[OpenConnection], data: Bytes, heard: Bytes) Result[Bytes, String] do
   if not call IsQuiet on connection within time.infinity do
     return Ok(heard + next_piece(connection, None)?)
@@ -578,13 +579,14 @@ fn end_copy(line: Line, last: Bytes, heard: Bytes) Result[(Answer, Line), String
   Ok((answer_of(notes(gather(line.connection, false, heard, [])?)), line))
 end
 
-# The data that came, what came of the next message, and how it ended if it did.
+# Returns the data received, the unprocessed bytes after it, and the final answer if the `copy` has
+# ended.
 fn get_piece(connection: Address[OpenConnection], have: Bytes) Result[(Option[Bytes], Bytes, Option[Answer]), String] do
   at, last = progress(have, 0)
   whole = bytes.slice(have, 0, at)
   rest = bytes.slice(have, at, bytes.length(have))
   data = bytes.join(payloads(whole))
-  # A mistake can come before the end, in another piece.
+  # An error can arrive before the end of the response, in a separate read.
   if lists.any(notes(whole), n -> n.kind == "E") and last != "Z" do
     return get_piece(connection, have + next_piece(connection, None)?)
   end
@@ -607,12 +609,12 @@ fn over(last: Option[Answer]) Result[Option[Bytes], String] do
   end
 end
 
-# ---- the start
+# ---- startup and authentication
 
 fn greet(connection: Address[OpenConnection], settings: Settings) Result[Void, String] do
   if settings.is_secure do
     call Write(<<8: U32, 80877103: U32>>) on connection?
-    # Exactly one letter: more could be from somebody in between.
+    # Exactly one byte: more could have been injected by a man in the middle.
     if next_piece(connection, Some(PATIENCE))? != b"S" do
       return Err("the server has no TLS")
     end
@@ -631,10 +633,10 @@ fn greet(connection: Address[OpenConnection], settings: Settings) Result[Void, S
   enter(connection, settings, b"", Waits)
 end
 
-# What the server has to prove, if the password goes by SCRAM.
+# The state of the SCRAM handshake, in which the server has to authenticate itself too.
 type Proof = Waits | Asked(nonce: String) | Expects(signature: Bytes) | Proven
 
-## The next message, and what came behind it.
+## Returns the next message, and the bytes after it.
 pub fn next_note(connection: Address[OpenConnection], have: Bytes, limit: Option[Int]) Result[(Note, Bytes), String] do
   match have do
     <<kind: Bytes(1), size: U32, body: Bytes(size - 4) | rest>> -> Ok((Note(kind: text(kind), body:), rest))
@@ -681,8 +683,8 @@ fn prove(asked: Bytes, settings: Settings, proof: Proof) Result[(Bytes, Proof), 
   end
 end
 
-# ---- SCRAM-SHA-256, as in RFC 5802 and RFC 7677. Each side proves that it knows the password, and
-# nobody who listens learns it.
+# ---- SCRAM-SHA-256, as in RFC 5802 and RFC 7677. Client and server prove to each other that they know
+# the password, without revealing it to an eavesdropper.
 
 fn begin_scram(kinds: Bytes) Result[(Bytes, Proof), String] do
   if not lists.contains(strings.split(text(kinds), "\0"), "SCRAM-SHA-256") do
@@ -716,7 +718,7 @@ end
 
 fn is_signed(last: String, signature: Bytes) Bool, do: crypto.is_same(strings.bytes(last), strings.bytes("v=" + bytes.to_base64(signature)))
 
-# The bits that are different in two of the same length.
+# Bitwise XOR of two values of the same length.
 fn differing(a: Bytes, b: Bytes) Bytes
 fn differing(<<a: U8 | more>>, <<b: U8 | rest>>), do: <<xor(math.to_int(a), math.to_int(b)): U8>> + differing(more, rest)
 fn differing(_, _), do: b""

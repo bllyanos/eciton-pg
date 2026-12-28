@@ -1,13 +1,13 @@
-# Places with names, like `:name`, which Postgres does not know.
+# Named placeholders like `:name`, which PostgreSQL does not support itself.
 
 import lists
 import regex
 import strings
 
-# Texts, names in quotes, comments and casts can have a `:` in them too.
+# A `:` in string literals, quoted identifiers, comments and casts is not a placeholder.
 TOKEN = "(?s:[eE]'(?:[^'\\\\]|\\\\.|'')*'|'(?:[^']|'')*'|\"[^\"]*\"|--[^\n]*|/\\*.*?\\*/|\\$\\$.*?\\$\\$|::|:=|:[A-Za-z_][A-Za-z0-9_]*)"
 
-## The statement with `$1`, `$2` and so on, and which name each of them has.
+## Returns the statement with `$1`, `$2` and so on, and the name of each parameter.
 pub fn named(sql: String) (String, List[String]) do
   found = regex.find_all(sql, TOKEN) |> lists.map(m -> m.text) |> lists.filter(is_place) |> lists.map(t -> strings.replace(t, ":", ""))
   names = lists.reduce(found, [], (all, name) -> if lists.contains(all, name) do all else all + [name] end)
