@@ -1,6 +1,7 @@
 # The module `jobs` of the standard library, with a pool instead of `sqlite`.
 
 import assert
+import cron
 import jobs
 import lists
 import maps
@@ -114,4 +115,40 @@ test "a job whose machine is gone is done by another one" do
   end), 1)
   assert.is_true(empty(queue))
   assert.equal(call Seen on memory, ["a"])
+end
+
+test "a job with a schedule runs when it was missed, and then at its next time" do
+  db = open("pool=3")
+  _ = call Run("drop table if exists _jobs") on db
+  # A table from before there were schedules.
+  _ = call Run("""
+    create table _jobs (
+      id bigint generated always as identity primary key, queue text not null, job text not null, planned bigint not null, starts bigint not null,
+      tries bigint not null default 0, error text, has_failed bigint not null default 0, name text, every bigint, unique (queue, name)
+    )
+    """) on db
+  queue: Queue[String] = jobs.queue(db, "planned") |> results.unwrap
+  memory = spawn Memory()
+  zone = time.zone("Asia/Jakarta") |> results.unwrap
+  yearly = cron.parse("30 4 1 1 *") |> results.unwrap
+  assert.equal(jobs.schedule(queue, "new year", yearly, zone, "hello"), Ok())
+  planned = () -> do
+    found: Result[Option[Int], String] = call First("select planned from _jobs where name = 'new year'") on db
+    found
+  end
+  due = cron.next_after(yearly, time.now(), zone)
+  assert.equal(planned(), Ok(due))
+  _ = call Run("update _jobs set planned = 1000, starts = 1000") on db
+  spawn jobs.Worker(jobs.work(queue, job -> do
+    _ = call Add(job) on memory
+    Ok()
+  end), 1)
+  assert.is_true(until(() -> planned() == Ok(due)))
+  time.sleep(500)
+  assert.equal(call Seen on memory, ["hello"])
+  assert.equal(jobs.schedule(queue, "new year", yearly, zone, "hello"), Ok())
+  assert.equal(jobs.repeat(queue, "new year", 60_000, "other"), Ok())
+  assert.equal(jobs.schedule(queue, "new year", yearly, zone, "hello"), Ok())
+  assert.equal(planned(), Ok(due))
+  assert.equal(jobs.stop_repeating(queue, "new year"), Ok())
 end

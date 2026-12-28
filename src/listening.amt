@@ -128,7 +128,7 @@ fn tell(have: Bytes, to: Address[Listener]) Bytes do
     <<b"A", size: U32, _: U32, body: Bytes(size - 8) | rest>> -> do
       match strings.split(wire.text(body), "\0") do
         [channel, text | _] -> cast Notified(channel, text) on to
-        _ -> to
+        _ -> None
       end
       tell(rest, to)
     end
