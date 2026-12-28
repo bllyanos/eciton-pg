@@ -17,7 +17,7 @@ fn open(more: String) Address[Pool] do
   results.unwrap(pg.connect("postgres://postgres:p%40ss%2Fword@#{place}?#{more}"))
 end
 
-server Memory do
+actor Memory do
   state seen: List[String] = []
 
   on Add(line: String) Int do

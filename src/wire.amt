@@ -79,7 +79,7 @@ LONGEST = 1_000_000
 TEXT_WITH_ZERO = "a text of Postgres cannot have the character 0 in it"
 
 ## Owns one connection, and reconnects when it is lost.
-pub server Wire(settings: Settings) do
+pub actor Wire(settings: Settings) do
   state line: Option[Line] = None
   state is_over: Bool = true
   state copying: Copying = Nothing

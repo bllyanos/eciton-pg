@@ -1,0 +1,7 @@
+[package]
+name = "pg"
+version = "0.5.0"
+amerta = "0.4"
+description = "A client for PostgreSQL, written in amerta"
+license = "MIT OR Apache-2.0"
+repository = "github.com/bllyanos/amerta-pg"
