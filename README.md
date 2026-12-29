@@ -3,7 +3,7 @@
 A PostgreSQL client for [Amerta](https://github.com/bllyanos/amerta-lang), written entirely in Amerta. It has a connection
 pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 
-**Status: experimental**, like Amerta itself. The API can change with every version. It needs Amerta 0.4.
+**Status: experimental**, like Amerta itself. The API can change with every version. It needs Amerta 0.5.
 
 ## Installation
 
