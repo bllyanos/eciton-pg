@@ -3,7 +3,7 @@
 A PostgreSQL client for [Tetramorium](https://github.com/bllyanos/tetramorium-lang), written entirely in Tetramorium. It has a connection
 pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 
-**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.6.
+**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.7.
 
 **[Documentation](https://terium.editiano.com/orm/postgres/index.html)**, together with that of the ORM
 
