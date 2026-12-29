@@ -5,6 +5,8 @@ pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 
 **Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.6.
 
+**[Documentation](https://terium.editiano.com/orm/postgres/index.html)**, together with that of the ORM
+
 ## Installation
 
 ```sh
