@@ -1,21 +1,21 @@
-# amerta-pg
+# tetramorium-pg
 
-A PostgreSQL client for [Amerta](https://github.com/bllyanos/amerta-lang), written entirely in Amerta. It has a connection
+A PostgreSQL client for [Tetramorium](https://github.com/bllyanos/tetramorium-lang), written entirely in Tetramorium. It has a connection
 pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 
-**Status: experimental**, like Amerta itself. The API can change with every version. It needs Amerta 0.5.
+**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.5.
 
 ## Installation
 
 ```sh
-amerta add github.com/bllyanos/amerta-pg
+terium add github.com/bllyanos/tetramorium-pg
 ```
 
 The module is imported as `pg`.
 
 ## Usage
 
-```amerta
+```terium
 import io
 import pg
 
@@ -42,7 +42,7 @@ fn main() do
 end
 ```
 
-[orm](https://github.com/bllyanos/amerta-orm) is an ORM that works with this client.
+[orm](https://github.com/bllyanos/tetramorium-orm) is an ORM that works with this client.
 
 ## Statements
 
@@ -64,10 +64,10 @@ end
   is a `(User, Option[Post])`. The number is the index in the tuple. With a `?`, that element is `None` if all of its
   columns are NULL. Fields with a `@json.Name` use that name here.
 - **Prepared statements:** a statement with values is prepared once for each connection, and reused after that.
-- **The timeout of a `call` is 5 seconds**, as always in Amerta, but the statement continues on the server.
+- **The timeout of a `call` is 5 seconds**, as always in Tetramorium, but the statement continues on the server.
   `within 60_000` waits longer, and `?statement_timeout=5000` in the connection URL also cancels it on the server.
 
-| PostgreSQL | Amerta |
+| PostgreSQL | Tetramorium |
 | --- | --- |
 | `int2`, `int4`, `int8` | `Int` |
 | `float4`, `float8` | `Float` |
@@ -82,7 +82,7 @@ end
 
 ## Transactions
 
-```amerta
+```terium
 moved = pg.transaction(db, tx -> do
   call Run("update accounts set amount = amount - $1 where id = $2", (10, from)) on tx?
   call Run("update accounts set amount = amount + $1 where id = $2", (10, to)) on tx
@@ -98,7 +98,7 @@ end)
 
 `pg.listen` subscribes an actor to channels, and `pg.notify` sends a notification:
 
-```amerta
+```terium
 actor Orders do
   on Notified(_: String, id: String), do: io.print("a new order:", id)
   on Missed, do: io.print("look at the table again")
@@ -119,7 +119,7 @@ pg.notify(db, "orders", "17")?
 
 ## Bulk data
 
-```amerta
+```terium
 count = pg.copy_in(db, "copy numbers (id, name) from stdin", out -> do
   cast Send(pg.line([Some("1"), Some("one")])) on out
   cast Send(pg.line([Some("2"), None])) on out
@@ -147,7 +147,7 @@ sum = pg.fold_rows(db, User, "select * from users where age > $1", 18, 0, (sum, 
 The module `jobs` of the standard library works with a pool as it does with SQLite. Several machines can then share the
 work:
 
-```amerta
+```terium
 emails: Queue[Email] = jobs.queue(db, "emails")?
 pg.transaction(db, tx -> jobs.add(jobs.within(emails, tx), Email(to: "ada@example.com")))?
 spawn App(jobs.work(emails, send))      # a supervisor with a jobs.Worker, on every machine
@@ -158,10 +158,10 @@ those of the database server, so the clocks of the machines do not matter.
 
 ## Cluster discovery
 
-The nodes of a [cluster](https://github.com/bllyanos/amerta-lang/blob/main/docs/guide/cluster.md) have to discover each
+The nodes of a [cluster](https://github.com/bllyanos/tetramorium-lang/blob/main/docs/guide/cluster.md) have to discover each
 other. If they share a database, that needs no other service:
 
-```amerta
+```terium
 cluster.join(cluster.Settings(find: pg.nodes(db), secret: options.unwrap(system.env("CLUSTER_SECRET"))))
 ```
 
@@ -175,7 +175,7 @@ This does not work through PgBouncer, as PostgreSQL then only sees the address o
 
 An `Err` is a string that ends with the SQLSTATE error code of PostgreSQL. `pg.code` extracts it:
 
-```amerta
+```terium
 match call Run("insert into users (name) values ($1)", name) on db do
   Ok(_) -> "welcome"
   Err(why) -> if pg.code(why) == Some("23505") do "this name is taken" else "sorry" end

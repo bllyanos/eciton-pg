@@ -1,6 +1,6 @@
 # A PostgreSQL client whose queries decode rows into types.
 #
-# ```amerta
+# ```terium
 # #| import pg
 # #| struct User do
 # #|   id: Int
@@ -281,7 +281,7 @@ actor Transaction(line: Address[Wire], depth: Int) do
   on First[A, B](sql: String, values: B) Result[Option[A], String], do: first(inside(line, filled(sql, values, 1)))
 
   on Within[A](work: fn(Address[Database]) Result[A, String]) Result[A, String] do
-    point = "amerta_#{depth}"
+    point = "terium_#{depth}"
     inside(line, plain("savepoint #{point}"))?
     done = match work_with(line, depth + 1, work) do
       Ok(value) -> do
@@ -340,7 +340,7 @@ end
 ## Bulk inserts data into a table with `copy ... from stdin`, and returns the number of rows. `make`
 ## sends the data in chunks, so it never has to fit in memory as a whole:
 ##
-## ```amerta
+## ```terium
 ## #| import bytes
 ## #| import pg
 ## fn count(out: Address[Copy], n: Int) Result[Void, String] do
@@ -448,7 +448,7 @@ end
 ## whole. `f` receives the accumulator and the next chunk, and the server waits for it (backpressure).
 ## An `Err` stops it early. A chunk consists of one or several complete rows:
 ##
-## ```amerta
+## ```terium
 ## #| import bytes
 ## #| import files
 ## #| import pg
@@ -484,7 +484,7 @@ end
 ## Reduces the rows of a query one by one, so they never have to fit in memory as a whole. `f` receives
 ## the accumulator and the next row. An `Err` stops it early.
 ##
-## ```amerta
+## ```terium
 ## #| import pg
 ## #| struct User do
 ## #|   id: Int
@@ -516,7 +516,7 @@ fn begin_fold[A, B](db: Address[Database], of: Type[A], job: Result[Job, String]
   match actors.as(db, Transaction) do
     None -> transaction(db, tx -> begin_fold(tx, of, job, first, f))
     Some(tx) -> do
-      portal = "amerta_" + bytes.to_hex(random.bytes(8))
+      portal = "terium_" + bytes.to_hex(random.bytes(8))
       answer = inside_of(tx, job? with (place: Inside, portal:))?
       made = fold_answers(tx, of, portal, answer, answer.columns, first, f)
       cast Through(line -> line |> cast Shut(portal)) on tx
@@ -560,7 +560,7 @@ end
 ## Subscribes an actor to channels. It receives every notification as `Notified(channel, text)`. Any
 ## actor that handles this message and `Missed` can subscribe:
 ##
-## ```amerta
+## ```terium
 ## #| import io
 ## #| import pg
 ## actor Orders do
