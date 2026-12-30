@@ -1,4 +1,4 @@
-# tetramorium-pg
+# tm-pg
 
 A PostgreSQL client for [Tetramorium](https://github.com/bllyanos/tetramorium-lang), written entirely in Tetramorium. It has a connection
 pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
@@ -10,7 +10,7 @@ pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tetramorium-pg
+terium add github.com/bllyanos/tm-pg
 ```
 
 The module is imported as `pg`.
@@ -44,7 +44,7 @@ fn main() do
 end
 ```
 
-[orm](https://github.com/bllyanos/tetramorium-orm) is an ORM that works with this client.
+[orm](https://github.com/bllyanos/tm-orm) is an ORM that works with this client.
 
 ## Statements
 
