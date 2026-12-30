@@ -3,9 +3,9 @@
 A PostgreSQL client for [Eciton](https://github.com/bllyanos/eciton-lang), written entirely in Eciton. It has a connection
 pool, typed rows, transactions, `LISTEN`/`NOTIFY` and `COPY`.
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.7.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.8.
 
-**[Documentation](https://terium.editiano.com/orm/postgres/index.html)**, together with that of the ORM
+**[Documentation](https://eciton.editiano.com/orm/postgres/index.html)**, together with that of the ORM
 
 ## Installation
 
