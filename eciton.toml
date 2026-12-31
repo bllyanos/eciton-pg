@@ -1,7 +1,7 @@
 [package]
 name = "pg"
-version = "0.10.0"
-eciton = "0.9"
+version = "0.11.0"
+eciton = "0.10"
 description = "A client for PostgreSQL, written in Eciton"
 license = "MIT OR Apache-2.0"
 repository = "github.com/bllyanos/eciton-pg"
